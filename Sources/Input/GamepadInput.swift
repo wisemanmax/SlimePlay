@@ -30,6 +30,8 @@ final class GamepadInput {
 
 	let queue = DispatchQueue(label: "SlimePlay.input", qos: .userInteractive)
 	var motionEnabled = false
+	/// Map the keyboard onto the pad (PlayStation). Off for PC streams, which send real keys (DesktopInput).
+	var keyboardAsGamepad = true
 	/// The PS button is captured by macOS (Game Center). Touchpad click + Options sends it instead.
 	var homeCombo: GamepadButtons = [.touchpadClick, .menu]
 
@@ -392,6 +394,9 @@ final class GamepadInput {
 
 	private func attachKeyboard(_ newKeyboard: GCKeyboard?) {
 		keyboard?.keyboardInput?.keyChangedHandler = nil
+		keyboard = nil
+		pressedKeys = []
+		guard keyboardAsGamepad else { return }
 		keyboard = newKeyboard
 		pressedKeys = []
 		newKeyboard?.handlerQueue = queue

@@ -5,6 +5,9 @@ struct HomeView: View {
 	@Bindable var settings: AppSettings
 	@Bindable var router: AppRouter
 	let play: (SavedConsole) -> Void
+	let playPC: (SavedPC, PCApp) -> Void
+	let xbox: XboxStore
+	let playXbox: (XboxConsole) -> Void
 
 	@Environment(\.scenePhase) private var scenePhase
 	@State private var showSettings = false
@@ -13,16 +16,33 @@ struct HomeView: View {
 
 	var body: some View {
 		Group {
-			if store.consoles.isEmpty {
+			if store.consoles.isEmpty && store.pcs.isEmpty && !showsXbox {
 				emptyState
 			} else {
 				ScrollView {
-					LazyVGrid(columns: [GridItem(.adaptive(minimum: Metrics.cardMinWidth), spacing: Metrics.gridSpacing)],
-					          alignment: .leading, spacing: Metrics.gridSpacing) {
-						ForEach(store.consoles) { console in
-							ConsoleCard(console: console, refreshToken: refreshToken, play: play,
-							            rename: { store.rename(console, to: $0) },
-							            remove: { store.delete(console) })
+					VStack(alignment: .leading, spacing: Metrics.gridSpacing * 1.5) {
+						if !store.consoles.isEmpty {
+							section("PlayStation") {
+								ForEach(store.consoles) { console in
+									ConsoleCard(console: console, refreshToken: refreshToken, play: play,
+									            rename: { store.rename(console, to: $0) },
+									            remove: { store.delete(console) })
+								}
+							}
+						}
+						if showsXbox {
+							section("Xbox") {
+								XboxSection(store: xbox, play: playXbox)
+							}
+						}
+						if !store.pcs.isEmpty {
+							section("PC") {
+								ForEach(store.pcs) { pc in
+									PCCard(pc: pc, refreshToken: refreshToken, play: playPC,
+									       rename: { store.rename(pc, to: $0) },
+									       remove: { store.delete(pc) })
+								}
+							}
 						}
 					}
 					.padding(Metrics.screenPadding)
@@ -38,9 +58,22 @@ struct HomeView: View {
 		.sheet(isPresented: $router.showPair) {
 			NavigationStack { PairConsoleView(store: store, settings: settings) }
 		}
+		.sheet(isPresented: $router.showAddPC) {
+			NavigationStack { AddPCView(store: store) }
+		}
+		.sheet(isPresented: $router.showXboxSignIn) {
+			NavigationStack {
+				XboxSignInView { Task { await xbox.loadAccount() } }
+			}
+		}
 #if !os(macOS)
 		.sheet(isPresented: $showSettings) {
-			NavigationStack { SettingsView(settings: settings) }
+			NavigationStack {
+				SettingsView(settings: settings, xbox: xbox, onXboxSignIn: {
+					// Once the settings sheet has gone
+					DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { router.showXboxSignIn = true }
+				})
+			}
 		}
 #endif
 		// Consoles paired on another device arrive through iCloud Keychain while the app is in the background,
@@ -59,10 +92,16 @@ struct HomeView: View {
 				ConsoleIcon(size: Metrics.iconSize * 1.4)
 			}
 		} description: {
-			Text("Pair your PS5 or PS4 once and it appears on all your Apple devices through iCloud Keychain.")
+			Text(XboxSupport.isAvailable
+				? "Pair a PS5, PS4 or PC once and it appears on all your Apple devices through iCloud Keychain. For Xbox, sign in with your Microsoft account."
+				: "Pair a PS5, PS4 or PC once and it appears on all your Apple devices through iCloud Keychain.")
 		} actions: {
-			Button("Pair a Console") { router.showPair = true }
+			Button("Pair a PlayStation") { router.showPair = true }
 				.primaryButtonStyle()
+			if XboxSupport.isAvailable {
+				Button("Sign In to Xbox") { router.showXboxSignIn = true }
+			}
+			Button("Add a PC") { router.showAddPC = true }
 		}
 		.frame(maxWidth: .infinity, maxHeight: .infinity)
 	}
@@ -70,10 +109,16 @@ struct HomeView: View {
 	@ToolbarContentBuilder
 	private var toolbar: some ToolbarContent {
 		ToolbarItem(placement: .primaryAction) {
-			Button { router.showPair = true } label: {
-				Label("Pair a Console", systemImage: "plus")
+			Menu {
+				Button("Pair a PlayStation…", systemImage: "playstation.logo") { router.showPair = true }
+				if XboxSupport.isAvailable, !xbox.signedIn {
+					Button("Sign In to Xbox…", systemImage: "xbox.logo") { router.showXboxSignIn = true }
+				}
+				Button("Add a PC…", systemImage: "desktopcomputer") { router.showAddPC = true }
+			} label: {
+				Label("Add", systemImage: "plus")
 			}
-			.help("Pair a PS5 or PS4")
+			.help(XboxSupport.isAvailable ? "Pair a PlayStation, sign in to Xbox or add a PC" : "Pair a PlayStation or add a PC")
 		}
 #if os(macOS)
 		ToolbarItem {
@@ -97,9 +142,25 @@ struct HomeView: View {
 #endif
 	}
 
+	private func section<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
+		VStack(alignment: .leading, spacing: Metrics.gridSpacing * 0.75) {
+			Text(title)
+				.font(.title3.weight(.semibold))
+				.foregroundStyle(.secondary)
+				.accessibilityAddTraits(.isHeader)
+			LazyVGrid(columns: [GridItem(.adaptive(minimum: Metrics.cardMinWidth), spacing: Metrics.gridSpacing)],
+			          alignment: .leading, spacing: Metrics.gridSpacing) {
+				content()
+			}
+		}
+	}
+
+	private var showsXbox: Bool { XboxSupport.isAvailable && xbox.signedIn }
+
 	private func reloadAll() {
 		store.reload()
 		refreshToken += 1
+		if showsXbox { Task { await xbox.refresh() } }
 	}
 }
 

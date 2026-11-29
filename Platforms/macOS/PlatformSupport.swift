@@ -62,6 +62,8 @@ struct MetalLayerView: NSViewRepresentable {
 	let presenter: MetalPresenter
 	/// Only used on Apple TV (lets the controller drive the menu while it's open).
 	var interactive = false
+	/// Touch-as-mouse is iPhone/iPad only; the Mac's own mouse is read through GameController.
+	var pointer: PointerInput?
 
 	func makeNSView(context: Context) -> MetalHostView { MetalHostView(presenter: presenter) }
 	func updateNSView(_ view: MetalHostView, context: Context) {}
@@ -71,6 +73,8 @@ enum PlatformSupport {
 	private static var activity: NSObjectProtocol?
 	private static var keyMonitor: Any?
 	private static var escapeAction: (() -> Void)?
+	private static var escapeNeedsCommand = false
+	private static var mouseCaptured = false
 
 	static func keepAwake(_ on: Bool) {
 		if on, activity == nil {
@@ -90,13 +94,19 @@ enum PlatformSupport {
 	}
 
 	/// While on, key presses are swallowed so AppKit doesn't beep at each one; GameController reads the
-	/// keyboard separately, so the game still gets them. ⌘ shortcuts pass through, and Esc calls `onEscape`.
-	static func captureKeyboard(_ on: Bool, onEscape: (() -> Void)? = nil) {
+	/// keyboard separately, so the game still gets them. ⌘ shortcuts pass through. The menu key calls
+	/// `onEscape`: Esc, or ⌘⎋ when `menuNeedsCommand` (PC streams, where Esc belongs to the PC).
+	static func captureKeyboard(_ on: Bool, menuNeedsCommand: Bool = false, onEscape: (() -> Void)? = nil) {
 		escapeAction = onEscape
+		escapeNeedsCommand = menuNeedsCommand
 		if on, keyMonitor == nil {
 			keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { event in
-				if event.modifierFlags.contains(.command) { return event }
-				if event.type == .keyDown, event.keyCode == 53, !event.isARepeat { escapeAction?() }
+				let command = event.modifierFlags.contains(.command)
+				if event.type == .keyDown, event.keyCode == 53, command == escapeNeedsCommand {
+					if !event.isARepeat { escapeAction?() }
+					return nil
+				}
+				if command { return event }
 				return nil
 			}
 		} else if !on, let monitor = keyMonitor {
@@ -104,6 +114,25 @@ enum PlatformSupport {
 			keyMonitor = nil
 		}
 	}
+}
+
+extension PlatformSupport {
+	/// PC streams: hides the pointer and stops it moving on screen, so raw mouse motion (read through
+	/// GameController) goes to the PC. Released whenever the menu opens or the app loses focus.
+	static func captureMouse(_ on: Bool) {
+		guard on != mouseCaptured else { return }
+		mouseCaptured = on
+		CGAssociateMouseAndMouseCursorPosition(on ? 0 : 1)
+		if on { NSCursor.hide() } else { NSCursor.unhide() }
+	}
+
+	/// The main display's resolution in pixels, for "Match This Screen" PC streams.
+	static var screenPixelSize: CGSize {
+		guard let screen = NSScreen.main else { return CGSize(width: 1920, height: 1080) }
+		return CGSize(width: screen.frame.width * screen.backingScaleFactor, height: screen.frame.height * screen.backingScaleFactor)
+	}
+
+	static var maxRefreshRate: Int { NSScreen.main?.maximumFramesPerSecond ?? 60 }
 }
 
 final class TouchControls {

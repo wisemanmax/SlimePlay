@@ -7,6 +7,33 @@ import UIKit
 final class MetalHostView: UIView {
 	let presenter: MetalPresenter
 	private var displayLink: CADisplayLink?
+	/// PC streams: touch works as a trackpad for the PC's mouse.
+	var pointer: PointerInput? {
+		didSet { if (pointer == nil) != (oldValue == nil) { updateGestures() } }
+	}
+	private lazy var movePan: UIPanGestureRecognizer = {
+		let pan = UIPanGestureRecognizer(target: self, action: #selector(handleMove(_:)))
+		pan.maximumNumberOfTouches = 1
+		return pan
+	}()
+	private lazy var scrollPan: UIPanGestureRecognizer = {
+		let pan = UIPanGestureRecognizer(target: self, action: #selector(handleScroll(_:)))
+		pan.minimumNumberOfTouches = 2
+		pan.allowedScrollTypesMask = .all // trackpad and mouse-wheel scrolling too
+		return pan
+	}()
+	private lazy var tap: UITapGestureRecognizer = {
+		let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+		tap.require(toFail: twoFingerTap)
+		return tap
+	}()
+	private lazy var twoFingerTap: UITapGestureRecognizer = {
+		let tap = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
+		tap.numberOfTouchesRequired = 2
+		return tap
+	}()
+	/// Points of finger travel → PC pixels
+	private static let pointerSpeed: CGFloat = 1.6
 
 	init(presenter: MetalPresenter) {
 		self.presenter = presenter
@@ -26,6 +53,33 @@ final class MetalHostView: UIView {
 		presenter.layer.contentsScale = scale
 		presenter.updateDrawableSize(CGSize(width: bounds.width * scale, height: bounds.height * scale))
 		CATransaction.commit()
+	}
+
+	private func updateGestures() {
+		for recognizer in [movePan, scrollPan, tap, twoFingerTap] {
+			if pointer != nil { addGestureRecognizer(recognizer) } else { removeGestureRecognizer(recognizer) }
+		}
+	}
+
+	@objc private func handleMove(_ pan: UIPanGestureRecognizer) {
+		let t = pan.translation(in: self)
+		pan.setTranslation(.zero, in: self)
+		pointer?.move(dx: Float(t.x * Self.pointerSpeed), dy: Float(t.y * Self.pointerSpeed))
+	}
+
+	@objc private func handleScroll(_ pan: UIPanGestureRecognizer) {
+		let t = pan.translation(in: self)
+		pan.setTranslation(.zero, in: self)
+		// Content follows the fingers: dragging down scrolls up (positive wheel)
+		pointer?.scroll(Float(t.y) * 4)
+	}
+
+	@objc private func handleTap(_ tap: UITapGestureRecognizer) {
+		pointer?.click(.left)
+	}
+
+	@objc private func handleTwoFingerTap(_ tap: UITapGestureRecognizer) {
+		pointer?.click(.right)
 	}
 
 	override func didMoveToWindow() {
@@ -54,9 +108,13 @@ struct MetalLayerView: UIViewRepresentable {
 	let presenter: MetalPresenter
 	/// Only used on Apple TV (lets the controller drive the menu while it's open).
 	var interactive = false
+	/// Touch-as-mouse for PC streams; nil leaves touches alone.
+	var pointer: PointerInput?
 
 	func makeUIView(context: Context) -> MetalHostView { MetalHostView(presenter: presenter) }
-	func updateUIView(_ view: MetalHostView, context: Context) {}
+	func updateUIView(_ view: MetalHostView, context: Context) {
+		view.pointer = pointer
+	}
 }
 
 enum PlatformSupport {
@@ -74,7 +132,19 @@ enum PlatformSupport {
 	}
 
 	/// Mac only.
-	static func captureKeyboard(_ on: Bool, onEscape: (() -> Void)? = nil) {}
+	static func captureKeyboard(_ on: Bool, menuNeedsCommand: Bool = false, onEscape: (() -> Void)? = nil) {}
+
+	/// Mac only.
+	static func captureMouse(_ on: Bool) {}
+
+	private static var screen: UIScreen? {
+		UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+	}
+
+	/// The screen's native resolution in pixels, for "Match This Screen" PC streams.
+	static var screenPixelSize: CGSize { screen?.nativeBounds.size ?? CGSize(width: 1920, height: 1080) }
+
+	static var maxRefreshRate: Int { screen?.maximumFramesPerSecond ?? 60 }
 }
 
 /// On-screen controller for iPhone/iPad, shown whenever no physical controller is connected.

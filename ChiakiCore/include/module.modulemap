@@ -1,4 +1,5 @@
 module ChiakiCore {
-	umbrella header "ChiakiCore.h"
+	// A plain header, not an umbrella: the include folder is shared with MoonlightCore's headers
+	header "ChiakiCore.h"
 	export *
 }

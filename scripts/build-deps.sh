@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds OpenSSL (libcrypto) and Opus as static libraries for every Apple slice.
-# Output: build/<platform>/prefix/{include,lib}
+# Builds OpenSSL (libcrypto, libssl) and Opus as static libraries for every Apple slice.
+# Output: build/<platform>/prefix/{include,lib}, combined into build/SlimeDeps.xcframework
 # Adapted from inficity/chiaki-ios and Piggy90/chiaki-tvos (AGPL-3.0).
 set -euo pipefail
 
@@ -70,3 +70,16 @@ for p in "${PLATFORMS[@]}"; do
 	build_openssl "$p"
 	build_opus "$p"
 done
+
+# One copy of OpenSSL (libcrypto + libssl) and Opus for every C library in the app (ChiakiCore, MoonlightCore).
+# Each library bundling its own copy would give duplicate symbols at link time.
+args=()
+for p in "${PLATFORMS[@]}"; do
+	prefix="$BUILD/$p/prefix"
+	libtool -static -o "$BUILD/$p/libSlimeDeps.a" \
+		"$prefix/lib/libcrypto.a" "$prefix/lib/libssl.a" "$prefix/lib/libopus.a" 2>/dev/null
+	args+=(-library "$BUILD/$p/libSlimeDeps.a")
+done
+rm -rf "$BUILD/SlimeDeps.xcframework"
+xcodebuild -create-xcframework "${args[@]}" -output "$BUILD/SlimeDeps.xcframework" >/dev/null
+echo "==> $BUILD/SlimeDeps.xcframework"

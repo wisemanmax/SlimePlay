@@ -4,7 +4,7 @@ import AppKit
 #endif
 
 struct StreamView: View {
-	let session: PSSession
+	let session: any StreamBackend
 	@Bindable var settings: AppSettings
 	let close: () -> Void
 	/// Starts a fresh session with the same console (after a disconnect).
@@ -21,7 +21,8 @@ struct StreamView: View {
 	var body: some View {
 		ZStack {
 			Color.black.ignoresSafeArea()
-			MetalLayerView(presenter: session.presenter, interactive: showMenu || session.state != .streaming)
+			MetalLayerView(presenter: session.presenter, interactive: showMenu || session.state != .streaming,
+			               pointer: session.state == .streaming && !showMenu ? session.pointer : nil)
 				.ignoresSafeArea()
 
 			if settings.showHUD, session.state == .streaming, let stats = session.stats {
@@ -68,13 +69,21 @@ struct StreamView: View {
 		// so this one only closes and the controller handler only opens.
 		.onExitCommand { if showMenu { closeMenu() } }
 #elseif os(macOS)
-		.onExitCommand { showMenu ? closeMenu() : openMenu() }
+		.onExitCommand {
+			if showMenu {
+				closeMenu()
+			} else if session.pointer == nil {
+				openMenu()
+			}
+		}
 		// Losing focus: release everything at the console, but keep drawing (the window may still be visible)
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
 			session.setInputActive(false)
+			PlatformSupport.captureMouse(false)
 		}
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
 			session.setInputActive(true)
+			updateCapture()
 		}
 #endif
 		.onAppear {
@@ -87,19 +96,21 @@ struct StreamView: View {
 			// A 30 fps stream still asks the TV for 60 Hz: a 30 Hz mode makes everything else stutter.
 			let fps = max(settings.stream.fps, 60)
 			session.presenter.onFormat = { format, _ in PlatformSupport.matchDisplay(format: format, fps: fps) }
-			touch.start(enabled: settings.touchControls)
-			updateKeyboardCapture()
+			// PC streams use touch as the mouse, so no on-screen controller there
+			touch.start(enabled: settings.touchControls && session.pointer == nil)
+			updateCapture()
 		}
 		.onDisappear {
 			PlatformSupport.keepAwake(false)
 			PlatformSupport.matchDisplay(format: nil, fps: 60)
 			PlatformSupport.captureKeyboard(false)
+			PlatformSupport.captureMouse(false)
 			touch.stop()
 		}
 		.onChange(of: scenePhase) { _, phase in handle(phase) }
 		.animation(.easeOut(duration: 0.18), value: showMenu)
-		.onChange(of: showMenu) { updateKeyboardCapture() }
-		.onChange(of: session.state) { updateKeyboardCapture() }
+		.onChange(of: showMenu) { updateCapture() }
+		.onChange(of: session.state) { updateCapture() }
 	}
 
 	@ViewBuilder
@@ -112,7 +123,7 @@ struct StreamView: View {
 					Text(session.state == .reconnecting ? "Reconnecting to \(session.title)…" : "Connecting to \(session.title)…")
 						.font(.headline)
 					if session.attempt > 1 || session.state == .reconnecting {
-						Text("Attempt \(min(session.attempt + (session.state == .reconnecting ? 1 : 0), PSSession.maxAttempts)) of \(PSSession.maxAttempts)")
+						Text("Attempt \(min(session.attempt + (session.state == .reconnecting ? 1 : 0), session.maxAttempts)) of \(session.maxAttempts)")
 							.font(.subheadline)
 							.foregroundStyle(.secondary)
 					}
@@ -212,14 +223,18 @@ struct StreamView: View {
 	}
 
 	/// Mac: swallow key presses while playing so AppKit doesn't beep at each one (GameController still sees
-	/// them). Off while the menu or the passcode field is up, so those still get the keyboard.
-	private func updateKeyboardCapture() {
-		PlatformSupport.captureKeyboard(session.state == .streaming && !showMenu, onEscape: { openMenu() })
+	/// them), and for PC streams hide and lock the pointer so mouse motion goes to the PC. Off while the menu
+	/// or the passcode field is up, so those still get the keyboard and pointer. Esc opens the menu.
+	private func updateCapture() {
+		let playing = session.state == .streaming && !showMenu
+		// PC streams: Esc goes to the PC, so the menu is ⌘⎋ there
+		PlatformSupport.captureKeyboard(playing, menuNeedsCommand: session.pointer != nil, onEscape: { openMenu() })
+		PlatformSupport.captureMouse(playing && session.pointer != nil)
 	}
 
 	private func openMenu() {
 		guard session.state == .streaming else { return }
-		session.input.setPaused(true)
+		session.setMenuOpen(true)
 		showMenu = true
 		lastMenuChange = Date()
 	}
@@ -227,13 +242,13 @@ struct StreamView: View {
 	private func closeMenu() {
 		showMenu = false
 		lastMenuChange = Date()
-		session.input.setPaused(false)
+		session.setMenuOpen(false)
 	}
 
 	private func leave(sleepConsole: Bool) {
 		showMenu = false
 		if sleepConsole {
-			session.sleepAndStop { close() }
+			session.performHostActionAndStop { close() }
 		} else {
 			leaveNow()
 		}
@@ -246,7 +261,7 @@ struct StreamView: View {
 }
 
 private struct StreamMenu: View {
-	let session: PSSession
+	let session: any StreamBackend
 	@Bindable var settings: AppSettings
 	let resume: () -> Void
 	let leave: (_ sleepConsole: Bool) -> Void
@@ -272,9 +287,12 @@ private struct StreamMenu: View {
 			VStack(spacing: 10) {
 				// The controller's centre buttons, for touch controls and pads that lack them
 				HStack(spacing: 10) {
-					centreButton("Create", systemImage: "square.and.arrow.up") { session.press(.view) }
-					centreButton("PS", systemImage: "house.fill") { session.pressPS() }
-					centreButton("Options", systemImage: "line.3.horizontal") { session.press(.menu) }
+					let xbox = session.usesXboxButtonNames
+					centreButton(xbox ? "View" : "Create", systemImage: xbox ? "rectangle.on.rectangle" : "square.and.arrow.up") {
+						session.press(.view)
+					}
+					centreButton("Home", systemImage: "house.fill") { session.pressHome() }
+					centreButton(xbox ? "Menu" : "Options", systemImage: "line.3.horizontal") { session.press(.menu) }
 				}
 				Toggle(isOn: $settings.showHUD) {
 					Label("Latency Stats", systemImage: "gauge.with.dots.needle.33percent")
@@ -284,7 +302,9 @@ private struct StreamMenu: View {
 #endif
 				.padding(.horizontal, 4)
 				Divider()
-				menuButton("Put Console in Rest Mode", systemImage: "moon.fill") { leave(true) }
+				if let action = session.hostAction {
+					menuButton(LocalizedStringKey(action.title), systemImage: action.systemImage) { leave(true) }
+				}
 				menuButton("Disconnect", systemImage: "xmark.circle.fill", role: .destructive) { leave(false) }
 			}
 		}
@@ -339,6 +359,9 @@ struct LatencyHUD: View {
 			Text("Decode \(stats.decodeMs.label) · GPU \(stats.gpuMs.label) · to glass \(stats.displayMs.label) ms")
 			Text("Client total \(stats.clientPipelineMs.label) ms · input \(stats.inputMs.label) ms")
 			Text("Frames in \(stats.receivedFPS) · shown \(stats.presentedFPS) · skipped \(stats.replacedFrames) · lost \(stats.framesLost)")
+			if stats.poorConnection {
+				Text("⚠︎ Poor connection").foregroundStyle(.orange)
+			}
 			if stats.audioUnderruns > 0 || stats.audioDroppedMs > 0 {
 				Text("Audio gaps \(stats.audioUnderruns) · trimmed \(stats.audioDroppedMs) ms")
 			}
@@ -360,8 +383,12 @@ struct LatencyHUD: View {
 
 	private var networkLine: String {
 		var parts: [String] = []
-		// Measured once while connecting; libchiaki reports exactly 1 ms when it couldn't measure it
-		if stats.rttMs > 0, stats.rttMs != 1.0 { parts.append(String(format: "Handshake RTT %.1f ms", stats.rttMs)) }
+		if stats.rttIsLive {
+			parts.append(String(format: "RTT %.0f ms", stats.rttMs))
+		} else if stats.rttMs > 0, stats.rttMs != 1.0 {
+			// Measured once while connecting; libchiaki reports exactly 1 ms when it couldn't measure it
+			parts.append(String(format: "Handshake RTT %.1f ms", stats.rttMs))
+		}
 		parts.append(String(format: "%.1f Mbps", stats.bitrateMbps))
 		parts.append(String(format: "loss %.1f%%", stats.packetLossPercent))
 		return parts.joined(separator: " · ")

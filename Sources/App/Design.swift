@@ -102,8 +102,9 @@ struct AnyLabelStyle: LabelStyle {
 
 // MARK: - Console pieces
 
-/// The app's game-controller mark in a green tile.
+/// A green tile with a device symbol (game controller for consoles, desktop for PCs).
 struct ConsoleIcon: View {
+	var systemImage = "gamecontroller.fill"
 	var size: CGFloat = Metrics.iconSize
 
 	var body: some View {
@@ -111,7 +112,7 @@ struct ConsoleIcon: View {
 			.fill(LinearGradient(colors: [Brand.accent, Brand.accent.opacity(0.7)], startPoint: .topLeading, endPoint: .bottomTrailing))
 			.frame(width: size, height: size)
 			.overlay {
-				Image(systemName: "gamecontroller.fill")
+				Image(systemName: systemImage)
 					.font(.system(size: size * 0.44, weight: .semibold))
 					.foregroundStyle(Brand.night)
 			}
@@ -139,7 +140,11 @@ struct ConsoleStatusLabel: View {
 		case checking
 		case on(app: String?)
 		case rest
+		/// Xbox "Sleep" power mode (can be woken for remote play)
+		case sleep
 		case offline
+		/// Xbox switched fully off
+		case off
 		case unknown
 	}
 
@@ -164,7 +169,9 @@ struct ConsoleStatusLabel: View {
 		case .on(let app?): "On · \(app)"
 		case .on: "On"
 		case .rest: "Rest mode"
+		case .sleep: "Sleep"
 		case .offline: "Not found"
+		case .off: "Off"
 		case .unknown: "Unknown"
 		}
 	}
@@ -173,8 +180,8 @@ struct ConsoleStatusLabel: View {
 		switch kind {
 		case .checking: .secondary.opacity(0.5)
 		case .on: Brand.accent
-		case .rest: .orange
-		case .offline: .gray
+		case .rest, .sleep: .orange
+		case .offline, .off: .gray
 		case .unknown: .yellow
 		}
 	}

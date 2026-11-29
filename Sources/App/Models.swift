@@ -16,6 +16,9 @@ struct SavedConsole: Codable, Identifiable, Equatable {
 @Observable
 final class ConsoleStore {
 	private(set) var consoles: [SavedConsole] = []
+	/// Paired PCs (Sunshine / Apollo), stored and synced the same way as consoles.
+	private(set) var pcs: [SavedPC] = []
+	static let pcService = "SlimePlay.pc"
 
 	init() {
 		reload()
@@ -25,12 +28,47 @@ final class ConsoleStore {
 #if DEBUG
 		if let demo = Self.demoConsoles {
 			consoles = demo
+			pcs = Self.demoPCs
 			return
 		}
 #endif
 		consoles = Keychain.all().values
 			.compactMap { try? JSONDecoder().decode(SavedConsole.self, from: $0) }
 			.sorted { $0.pairedAt < $1.pairedAt }
+		pcs = Keychain.all(service: Self.pcService).values
+			.compactMap { try? JSONDecoder().decode(SavedPC.self, from: $0) }
+			.sorted { $0.pairedAt < $1.pairedAt }
+	}
+
+	func save(_ pc: SavedPC) {
+#if DEBUG
+		guard Self.demoConsoles == nil else { return }
+#endif
+		guard let data = try? JSONEncoder().encode(pc) else { return }
+		Keychain.set(data, for: pc.id.uuidString, service: Self.pcService)
+		reload()
+	}
+
+	func delete(_ pc: SavedPC) {
+#if DEBUG
+		guard Self.demoConsoles == nil else { return }
+#endif
+		Keychain.delete(pc.id.uuidString, service: Self.pcService)
+		reload()
+	}
+
+	func rename(_ pc: SavedPC, to name: String) {
+		let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !trimmed.isEmpty, trimmed != pc.name else { return }
+		var renamed = pc
+		renamed.name = trimmed
+		save(renamed)
+	}
+
+	func rememberApp(_ appID: Int, for pc: SavedPC) {
+		guard pc.lastAppID != appID, var current = pcs.first(where: { $0.id == pc.id }) else { return }
+		current.lastAppID = appID
+		save(current)
 	}
 
 	func save(_ console: SavedConsole) {
@@ -63,6 +101,11 @@ final class ConsoleStore {
 		let address = UserDefaults.standard.string(forKey: "SlimePlayDemoAddress") ?? "192.0.2.10"
 		return [console("Living Room PS5", address, ps5: true), console("Bedroom PS4", "192.0.2.20", ps5: false)]
 	}()
+
+	private static let demoPCs: [SavedPC] = [
+		SavedPC(name: "Gaming PC", address: UserDefaults.standard.string(forKey: "SlimePlayDemoPCAddress") ?? "192.0.2.30",
+		        serverID: "demo", serverCertPEM: ""),
+	]
 #endif
 
 	func rename(_ console: SavedConsole, to name: String) {
@@ -78,6 +121,8 @@ final class ConsoleStore {
 @Observable
 final class AppRouter {
 	var showPair = false
+	var showAddPC = false
+	var showXboxSignIn = false
 	/// Bumped to ask the home screen to reload consoles and re-check their status.
 	var refreshRequests = 0
 	/// True while a stream is on screen; commands that would leave it are disabled.
@@ -90,6 +135,10 @@ final class AppSettings {
 	/// PSN account ID (base64), only needed while pairing.
 	var accountID: String { didSet { defaults.set(accountID, forKey: "psnAccountID") } }
 	var stream: PSStreamSettings { didSet { store(stream, "psStream") } }
+	/// PC (Sunshine / Apollo) stream settings
+	var pc: PCStreamSettings { didSet { store(pc, "pcStream") } }
+	/// Xbox remote-play stream settings
+	var xbox: XboxStreamSettings { didSet { store(xbox, "xboxStream") } }
 	/// MetalFX upscaling to the screen's native resolution (4K on an Apple TV 4K).
 	var upscaling: Bool { didSet { defaults.set(upscaling, forKey: "upscaling") } }
 	var allowHDR: Bool { didSet { defaults.set(allowHDR, forKey: "allowHDR") } }
@@ -110,6 +159,10 @@ final class AppSettings {
 		accountID = d.string(forKey: "psnAccountID") ?? ""
 		stream = d.data(forKey: "psStream").flatMap { try? JSONDecoder().decode(PSStreamSettings.self, from: $0) }
 			?? PSStreamSettings()
+		pc = d.data(forKey: "pcStream").flatMap { try? JSONDecoder().decode(PCStreamSettings.self, from: $0) }
+			?? PCStreamSettings()
+		xbox = d.data(forKey: "xboxStream").flatMap { try? JSONDecoder().decode(XboxStreamSettings.self, from: $0) }
+			?? XboxStreamSettings()
 		upscaling = d.bool(forKey: "upscaling")
 		allowHDR = d.bool(forKey: "allowHDR")
 		vsyncOff = d.bool(forKey: "vsyncOff")

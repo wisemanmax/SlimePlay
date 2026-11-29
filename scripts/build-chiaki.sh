@@ -1,5 +1,5 @@
 #!/bin/bash
-# Combines libchiaki + OpenSSL (libcrypto) + Opus per platform into build/ChiakiCore.xcframework.
+# Builds libchiaki per platform into build/ChiakiCore.xcframework (OpenSSL and Opus come from SlimeDeps.xcframework).
 # Run scripts/build-deps.sh first.
 # Adapted from inficity/chiaki-ios (AGPL-3.0).
 set -euo pipefail
@@ -26,8 +26,8 @@ for platform in "${PLATFORMS[@]}"; do
 		$(cmake_platform_args "$platform") -DDEPS_PREFIX="$prefix" >/dev/null
 	cmake --build "$work" -j"$(sysctl -n hw.ncpu)" >/dev/null
 	cp "$work/include/chiaki/config.h" "$HEADERS/chiaki/config.h"
-	libtool -static -o "$work/libChiakiCore.a" \
-		"$work/libchiaki.a" "$prefix/lib/libcrypto.a" "$prefix/lib/libopus.a" 2>/dev/null
+	# OpenSSL and Opus are linked once, from SlimeDeps.xcframework (shared with MoonlightCore)
+	libtool -static -o "$work/libChiakiCore.a" "$work/libchiaki.a" 2>/dev/null
 	args+=(-library "$work/libChiakiCore.a" -headers "$HEADERS")
 done
 

@@ -16,8 +16,8 @@ struct PSNSignInView: View {
 			// Behind the (transparent) web view: Sony's page draws itself with JavaScript several seconds after
 			// it "finishes" loading, so this shows until the page actually covers it.
 			ProgressView("Opening PlayStation Network…")
-			PSNWebView(url: PSNAccount.loginURL) { code in
-				Task { await finish(code) }
+			AuthWebView(url: PSNAccount.loginURL, isRedirect: { PSNAccount.authorizationCode(from: $0) != nil }) { url in
+				if let code = PSNAccount.authorizationCode(from: url) { Task { await finish(code) } }
 			}
 			if working {
 				ProgressView("Getting your account ID…")
@@ -54,23 +54,34 @@ struct PSNSignInView: View {
 	}
 }
 
-/// Watches navigation for the redirect that carries the authorization code, and stops it there.
+/// A sign-in page in a web view that stops at the redirect carrying the result and hands that URL back.
+/// Used for Sony's PSN sign-in and Microsoft's Xbox sign-in. Cookies aren't kept afterwards.
+struct AuthWebView {
+	let url: URL
+	/// true for the redirect that ends the sign-in (it is cancelled, not loaded)
+	let isRedirect: (URL) -> Bool
+	let onRedirect: (URL) -> Void
+}
+
+/// Watches navigation for the final redirect and stops it there.
 @MainActor
-private final class PSNNavigationDelegate: NSObject, WKNavigationDelegate {
-	private let onCode: (String) -> Void
+final class AuthNavigationDelegate: NSObject, WKNavigationDelegate {
+	private let isRedirect: (URL) -> Bool
+	private let onRedirect: (URL) -> Void
 	private var handled = false
 
-	init(onCode: @escaping (String) -> Void) {
-		self.onCode = onCode
+	init(isRedirect: @escaping (URL) -> Bool, onRedirect: @escaping (URL) -> Void) {
+		self.isRedirect = isRedirect
+		self.onRedirect = onRedirect
 	}
 
 	func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
 	             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
-		if let url = navigationAction.request.url, let code = PSNAccount.authorizationCode(from: url) {
+		if let url = navigationAction.request.url, isRedirect(url) {
 			decisionHandler(.cancel)
 			if !handled {
 				handled = true
-				onCode(code)
+				onRedirect(url)
 			}
 			return
 		}
@@ -78,38 +89,34 @@ private final class PSNNavigationDelegate: NSObject, WKNavigationDelegate {
 	}
 }
 
-@MainActor
-private func makeSignInWebView(url: URL, delegate: PSNNavigationDelegate) -> WKWebView {
-	let configuration = WKWebViewConfiguration()
-	// Don't keep Sony's cookies around after the sign-in
-	configuration.websiteDataStore = .nonPersistent()
-	let webView = WKWebView(frame: .zero, configuration: configuration)
-	webView.navigationDelegate = delegate
+extension AuthWebView {
+	@MainActor
+	fileprivate func makeWebView(delegate: AuthNavigationDelegate) -> WKWebView {
+		let configuration = WKWebViewConfiguration()
+		// Don't keep the provider's cookies around after the sign-in
+		configuration.websiteDataStore = .nonPersistent()
+		let webView = WKWebView(frame: .zero, configuration: configuration)
+		webView.navigationDelegate = delegate
 #if os(iOS)
-	webView.isOpaque = false
-	webView.backgroundColor = .clear
-	webView.scrollView.backgroundColor = .clear
+		webView.isOpaque = false
+		webView.backgroundColor = .clear
+		webView.scrollView.backgroundColor = .clear
 #endif
-	webView.load(URLRequest(url: url))
-	return webView
+		webView.load(URLRequest(url: url))
+		return webView
+	}
 }
 
 #if os(iOS)
-private struct PSNWebView: UIViewRepresentable {
-	let url: URL
-	let onCode: (String) -> Void
-
-	func makeCoordinator() -> PSNNavigationDelegate { PSNNavigationDelegate(onCode: onCode) }
-	func makeUIView(context: Context) -> WKWebView { makeSignInWebView(url: url, delegate: context.coordinator) }
+extension AuthWebView: UIViewRepresentable {
+	func makeCoordinator() -> AuthNavigationDelegate { AuthNavigationDelegate(isRedirect: isRedirect, onRedirect: onRedirect) }
+	func makeUIView(context: Context) -> WKWebView { makeWebView(delegate: context.coordinator) }
 	func updateUIView(_ view: WKWebView, context: Context) {}
 }
 #else
-private struct PSNWebView: NSViewRepresentable {
-	let url: URL
-	let onCode: (String) -> Void
-
-	func makeCoordinator() -> PSNNavigationDelegate { PSNNavigationDelegate(onCode: onCode) }
-	func makeNSView(context: Context) -> WKWebView { makeSignInWebView(url: url, delegate: context.coordinator) }
+extension AuthWebView: NSViewRepresentable {
+	func makeCoordinator() -> AuthNavigationDelegate { AuthNavigationDelegate(isRedirect: isRedirect, onRedirect: onRedirect) }
+	func makeNSView(context: Context) -> WKWebView { makeWebView(delegate: context.coordinator) }
 	func updateNSView(_ view: WKWebView, context: Context) {}
 }
 #endif
