@@ -5,10 +5,11 @@ struct SlimePlayApp: App {
 	@State private var store = ConsoleStore()
 	@State private var settings = AppSettings()
 	@State private var router = AppRouter()
+	@State private var xbox = XboxStore()
 
 	var body: some Scene {
 		WindowGroup {
-			RootView(store: store, settings: settings, router: router)
+			RootView(store: store, settings: settings, router: router, xbox: xbox)
 				.tint(Brand.accent)
 				.preferredColorScheme(.dark)
 #if os(macOS)
@@ -25,6 +26,13 @@ struct SlimePlayApp: App {
 				Button("Pair a Console…") { router.showPair = true }
 					.keyboardShortcut("n")
 					.disabled(router.streaming)
+				Button("Add a PC…") { router.showAddPC = true }
+					.keyboardShortcut("n", modifiers: [.command, .shift])
+					.disabled(router.streaming)
+				if XboxSupport.isAvailable {
+					Button("Sign In to Xbox…") { router.showXboxSignIn = true }
+						.disabled(router.streaming || xbox.signedIn)
+				}
 			}
 			CommandGroup(after: .newItem) {
 				Button("Refresh Consoles") { router.refreshRequests += 1 }
@@ -37,7 +45,8 @@ struct SlimePlayApp: App {
 #if os(macOS)
 		Settings {
 			NavigationStack {
-				SettingsView(settings: settings, showsDoneButton: false)
+				SettingsView(settings: settings, showsDoneButton: false, xbox: xbox,
+				             onXboxSignIn: { router.showXboxSignIn = true })
 			}
 			.frame(width: 540, height: 620)
 			.tint(Brand.accent)
@@ -51,9 +60,10 @@ struct RootView: View {
 	let store: ConsoleStore
 	@Bindable var settings: AppSettings
 	@Bindable var router: AppRouter
-	@State private var session: PSSession?
-	/// The console being streamed, so a dropped stream can be reconnected in one tap.
-	@State private var current: SavedConsole?
+	let xbox: XboxStore
+	@State private var session: (any StreamBackend)?
+	/// Starts the same stream again, so a dropped stream can be reconnected in one tap.
+	@State private var relaunch: (() -> Void)?
 	@State private var error: String?
 
 	var body: some View {
@@ -62,22 +72,22 @@ struct RootView: View {
 				StreamView(session: session, settings: settings, close: {
 					self.session = nil
 				}, reconnect: {
-					guard let current else { return }
 					self.session = nil
-					play(current)
+					relaunch?()
 				})
 				// A retry replaces the session: start the stream screen fresh so it wires up the new one
-				.id(session.id)
+				.id(ObjectIdentifier(session))
 				.transition(.opacity)
 			} else {
 				NavigationStack {
-					HomeView(store: store, settings: settings, router: router, play: play)
+					HomeView(store: store, settings: settings, router: router, play: play, playPC: play,
+					         xbox: xbox, playXbox: play)
 				}
 				.transition(.opacity)
 			}
 		}
-		.animation(.easeInOut(duration: 0.25), value: session?.id)
-		.onChange(of: session?.id) { router.streaming = session != nil }
+		.animation(.easeInOut(duration: 0.25), value: session.map(ObjectIdentifier.init))
+		.onChange(of: session.map(ObjectIdentifier.init)) { router.streaming = session != nil }
 		.alert("Couldn't Start the Stream", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
 			Button("OK", role: .cancel) {}
 		} message: {
@@ -98,7 +108,7 @@ struct RootView: View {
 			newSession.onRetry = { [weak newSession] in
 				retry(console, replacing: newSession, attempt: attempt + 1)
 			}
-			current = console
+			relaunch = { play(console) }
 			session = newSession
 			newSession.start()
 		} catch {
@@ -111,8 +121,37 @@ struct RootView: View {
 	private func retry(_ console: SavedConsole, replacing old: PSSession?, attempt: Int) {
 		old?.stop()
 		DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-			guard let old, session === old else { return }
+			guard let old, let current = session, current === old else { return }
 			play(console, attempt: attempt)
 		}
+	}
+
+	private func play(_ pc: SavedPC, app: PCApp) {
+		do {
+			let newSession = try PCSession(
+				pc: pc, app: app, settings: settings.pc, display: settings.displayOptions, motion: settings.motion,
+				screenSize: PlatformSupport.screenPixelSize, screenFPS: PlatformSupport.maxRefreshRate,
+				hdrAvailable: settings.allowHDR && PlatformSupport.displaySupportsHDR)
+			relaunch = { play(pc, app: app) }
+			store.rememberApp(app.id, for: pc)
+			session = newSession
+			newSession.start()
+		} catch {
+			self.error = error.localizedDescription
+		}
+	}
+
+	private func play(_ console: XboxConsole) {
+#if canImport(WebRTC)
+		do {
+			let newSession = try XboxSession(console: console, settings: settings.xbox, display: settings.displayOptions,
+			                                 screenSize: PlatformSupport.screenPixelSize)
+			relaunch = { play(console) }
+			session = newSession
+			newSession.start()
+		} catch {
+			self.error = error.localizedDescription
+		}
+#endif
 	}
 }

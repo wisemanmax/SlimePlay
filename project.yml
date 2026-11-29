@@ -8,6 +8,11 @@ options:
 configFiles:
   Debug: Config/App.xcconfig
   Release: Config/App.xcconfig
+packages:
+  # Google's WebRTC for Xbox remote play (iOS and macOS builds only; there's no tvOS build)
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    exactVersion: 158.0.0
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -25,12 +30,24 @@ targetTemplates:
     dependencies:
       - framework: build/ChiakiCore.xcframework
         embed: false
+      - framework: build/MoonlightCore.xcframework
+        embed: false
+      # OpenSSL + Opus, linked once for both protocol cores
+      - framework: build/SlimeDeps.xcframework
+        embed: false
+    settings:
+      base:
+        # MoonlightCore's module map sits in its own include subfolder (see scripts/build-moonlight.sh)
+        SWIFT_INCLUDE_PATHS: $(inherited) $(BUILT_PRODUCTS_DIR)/include/MoonlightCore
     info:
       properties: &commonInfo
         CFBundleDisplayName: SlimePlay
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSLocalNetworkUsageDescription: SlimePlay connects to your PlayStation on your home network to stream games.
+        NSLocalNetworkUsageDescription: SlimePlay connects to your PlayStation and PC on your home network to stream games.
+        # PCs running Sunshine or Apollo advertise themselves over Bonjour
+        NSBonjourServices:
+          - _nvstream._tcp
         GCSupportsControllerUserInteraction: true
         ITSAppUsesNonExemptEncryption: false
 
@@ -42,6 +59,8 @@ targets:
     sources:
       - Sources
       - Platforms/iOS
+    dependencies:
+      - package: WebRTC
     entitlements:
       path: Platforms/iOS/SlimePlay.entitlements
       properties:
@@ -117,6 +136,7 @@ targets:
       - Platforms/macOS
     dependencies:
       - sdk: CoreServices.framework # libchiaki's takion.c calls Gestalt to read the macOS version
+      - package: WebRTC
     entitlements:
       path: Platforms/macOS/SlimePlayMac.entitlements
       properties:

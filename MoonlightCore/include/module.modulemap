@@ -1,0 +1,4 @@
+module MoonlightCore {
+	header "MoonlightCore.h"
+	export *
+}

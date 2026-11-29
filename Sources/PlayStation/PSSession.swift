@@ -23,8 +23,11 @@ final class PSSession: StreamBackend, Identifiable {
 	/// Called on the main thread when the connection failed before streaming started, soon after starting
 	/// (typically right after waking the console). The owner should stop this session and start a new one.
 	@ObservationIgnored var onRetry: (() -> Void)?
-	static let maxAttempts = 3
+	static let attemptLimit = 3
 	static let retryWindow: CFTimeInterval = 20
+
+	var maxAttempts: Int { Self.attemptLimit }
+	var hostAction: HostAction? { HostAction(title: "Put Console in Rest Mode", systemImage: "moon.fill") }
 
 	@ObservationIgnored let presenter: MetalPresenter
 	@ObservationIgnored let input = GamepadInput()
@@ -183,7 +186,7 @@ final class PSSession: StreamBackend, Identifiable {
 	}
 
 	/// On-screen PS button (macOS grabs the controller's PS button for Game Center).
-	func pressPS() {
+	func pressHome() {
 		input.tap(.home)
 	}
 
@@ -207,9 +210,9 @@ final class PSSession: StreamBackend, Identifiable {
 		input.setInactive(!active)
 	}
 
-	/// Puts the PS5 in rest mode, then ends the session. The ctrl thread sends the command from a queue,
+	/// Puts the console in rest mode, then ends the session. The ctrl thread sends the command from a queue,
 	/// so give it a moment before disconnecting.
-	func sleepAndStop(completion: @escaping () -> Void) {
+	func performHostActionAndStop(completion: @escaping () -> Void) {
 		guard !stopped, state == .streaming else {
 			stop()
 			completion()
@@ -487,7 +490,7 @@ final class PSSession: StreamBackend, Identifiable {
 				&& quit.reason != CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH
 			DispatchQueue.main.async {
 				self.feedback.reset()
-				if retryable, !self.connected, !self.stopped, self.attempt < Self.maxAttempts,
+				if retryable, !self.connected, !self.stopped, self.attempt < Self.attemptLimit,
 				   CACurrentMediaTime() - self.startedAt < Self.retryWindow, let onRetry = self.onRetry {
 					self.state = .reconnecting
 					onRetry()

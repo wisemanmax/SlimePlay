@@ -43,6 +43,8 @@ struct MetalLayerView: UIViewControllerRepresentable {
 	let presenter: MetalPresenter
 	/// true while the stream menu is open, so the controller can navigate it.
 	var interactive = false
+	/// Touch-as-mouse is iPhone/iPad only.
+	var pointer: PointerInput?
 
 	func makeUIViewController(context: Context) -> MetalHostController { MetalHostController(presenter: presenter) }
 	func updateUIViewController(_ controller: MetalHostController, context: Context) {
@@ -76,7 +78,19 @@ enum PlatformSupport {
 	}
 
 	/// Mac only.
-	static func captureKeyboard(_ on: Bool, onEscape: (() -> Void)? = nil) {}
+	static func captureKeyboard(_ on: Bool, menuNeedsCommand: Bool = false, onEscape: (() -> Void)? = nil) {}
+
+	/// Mac only.
+	static func captureMouse(_ on: Bool) {}
+
+	private static var screen: UIScreen? {
+		UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first
+	}
+
+	/// The TV's current output resolution in pixels (3840×2160 on an Apple TV 4K in a 4K mode).
+	static var screenPixelSize: CGSize { screen?.nativeBounds.size ?? CGSize(width: 1920, height: 1080) }
+
+	static var maxRefreshRate: Int { screen?.maximumFramesPerSecond ?? 60 }
 }
 
 /// There's no on-screen controller on tvOS (GCVirtualController is iOS-only).

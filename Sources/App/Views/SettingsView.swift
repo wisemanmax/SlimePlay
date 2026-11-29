@@ -5,6 +5,9 @@ struct SettingsView: View {
 	@Bindable var settings: AppSettings
 	/// false in the Mac Settings window, which closes like any other window.
 	var showsDoneButton = true
+	/// The Xbox account (iPhone, iPad and Mac only)
+	var xbox: XboxStore?
+	var onXboxSignIn: (() -> Void)?
 	@Environment(\.dismiss) private var dismiss
 
 	/// AGPL-3.0: everyone who gets a build must be able to get the source.
@@ -41,9 +44,57 @@ struct SettingsView: View {
 					}
 				}
 			} header: {
-				Label("Stream", systemImage: "play.tv")
+				Label("PlayStation Stream", systemImage: "play.tv")
 			} footer: {
 				Text("Consoles send at most 1080p60. For the lowest latency use 1080p60 HEVC with the console on Ethernet. Higher bitrates look sharper, but each frame takes longer to arrive over Wi-Fi. PS4 always streams H.264 without HDR.")
+			}
+
+			Section {
+				Picker("Resolution", selection: $settings.pc.resolution) {
+					ForEach(PCStreamSettings.Resolution.allCases) { Text($0.label).tag($0) }
+				}
+				Picker("Frame rate", selection: $settings.pc.fps) {
+					ForEach(PCStreamSettings.fpsChoices, id: \.self) { fps in
+						Text(fps == 0 ? "Match This Screen (\(PlatformSupport.maxRefreshRate) Hz)" : "\(fps) fps").tag(fps)
+					}
+				}
+				Picker("Bitrate", selection: $settings.pc.bitrateKbps) {
+					ForEach(PCStreamSettings.bitrateChoices, id: \.self) { kbps in
+						Text(kbps == 0 ? "Automatic" : "\(kbps / 1000) Mbps").tag(kbps)
+					}
+				}
+				Picker("Codec", selection: $settings.pc.codec) {
+					ForEach(PCStreamSettings.Codec.allCases) { Text($0.label).tag($0) }
+				}
+				if settings.pc.codec != .h264 {
+					Toggle("HDR when the PC and app support it", isOn: $settings.pc.hdr)
+				}
+				Toggle("Also play sound on the PC", isOn: $settings.pc.playAudioOnPC)
+			} header: {
+				Label("PC Stream", systemImage: "desktopcomputer")
+			} footer: {
+				Text("Streams from Sunshine or Apollo. The PC renders at the resolution you pick, so “Match This Screen” gives native 4K or 120 Hz where your screen supports it. Automatic bitrate is about 20 Mbps for 1080p60 and 80 Mbps for 4K60.")
+			}
+
+			if XboxSupport.isAvailable, let xbox {
+				Section {
+					Picker("Quality", selection: $settings.xbox.quality) {
+						ForEach(XboxStreamSettings.Quality.allCases) { Text($0.label).tag($0) }
+					}
+					if xbox.signedIn {
+						LabeledContent("Account", value: xbox.gamertag ?? "Signed in")
+						Button("Sign Out of Xbox", role: .destructive) { Task { await xbox.signOut() } }
+					} else {
+						Button("Sign In to Xbox…") {
+							dismiss()
+							onXboxSignIn?()
+						}
+					}
+				} header: {
+					Label("Xbox Stream", systemImage: "xbox.logo")
+				} footer: {
+					Text("\(settings.xbox.quality.detail) Xbox sends at most 1080p60. Remote play has to be on in the Xbox's settings (Devices & connections › Remote features).")
+				}
 			}
 
 			Section {
@@ -87,7 +138,7 @@ struct SettingsView: View {
 			} header: {
 				Label("About", systemImage: "info.circle")
 			} footer: {
-				Text("SlimePlay is free software under the GNU AGPL-3.0, built on chiaki-ng's libchiaki. Not affiliated with or endorsed by Sony Interactive Entertainment.")
+				Text("SlimePlay is free software under the GNU AGPL-3.0, built on chiaki-ng's libchiaki, moonlight-common-c and WebRTC. Not affiliated with or endorsed by Sony Interactive Entertainment or Microsoft.")
 			}
 		}
 		.formStyle(.grouped)
@@ -105,7 +156,7 @@ struct SettingsView: View {
 #if os(tvOS)
 		", or the Siri Remote's Back button"
 #elseif os(macOS)
-		", or press Esc"
+		", or press Esc (⌘⎋ when streaming a PC)"
 #else
 		", or tap the menu button in the corner"
 #endif
