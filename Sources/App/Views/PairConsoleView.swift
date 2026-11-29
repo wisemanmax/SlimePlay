@@ -16,6 +16,8 @@ struct PairConsoleView: View {
 	@State private var busy = false
 	@State private var showSignIn = false
 	@State private var error: String?
+	/// Bumped on success, for the confirmation haptic.
+	@State private var paired = 0
 
 	var body: some View {
 		Form {
@@ -24,30 +26,47 @@ struct PairConsoleView: View {
 					Task { await scan() }
 				} label: {
 					HStack {
-						Label("Scan network", systemImage: "dot.radiowaves.left.and.right")
-						if scanning { Spacer(); ProgressView() }
+						Label(scanned == nil ? "Scan Network" : "Scan Again", systemImage: "dot.radiowaves.left.and.right")
+						if scanning {
+							Spacer()
+							ProgressView()
+						}
 					}
 				}
 				.disabled(scanning || busy)
 				if let scanned {
-					if scanned.isEmpty {
-						Text("No consoles found. Enter the IP below instead.").foregroundStyle(.secondary)
+					if scanned.isEmpty, !scanning {
+						Text("No consoles found on this network. Enter the console's IP below instead.")
+							.foregroundStyle(.secondary)
 					}
 					ForEach(scanned) { console in
 						Button { choose(console) } label: {
-							HStack {
-								VStack(alignment: .leading) {
-									Text(console.hostName ?? console.model)
-									Text("\(console.model) · \(console.address) · \(console.power == .ready ? "On" : "Rest mode")")
-										.font(.caption)
+							HStack(spacing: 12) {
+								ConsoleIcon(size: Metrics.iconSize * 0.7)
+								VStack(alignment: .leading, spacing: 2) {
+									HStack(spacing: 6) {
+										Text(console.hostName ?? console.model)
+										ModelBadge(model: console.model)
+									}
+									Text("\(console.address) · \(console.power == .ready ? "On" : "Rest mode")")
+										.font(.caption.monospacedDigit())
 										.foregroundStyle(.secondary)
 								}
 								Spacer()
 								if found?.address == console.address {
-									Image(systemName: "checkmark").foregroundStyle(.green)
+									Image(systemName: "checkmark.circle.fill")
+										.foregroundStyle(Brand.accent)
+										.accessibilityLabel("Selected")
 								}
 							}
 						}
+#if !os(tvOS)
+						// Normal text colours instead of the button tint; the whole row stays tappable
+						.buttonStyle(.plain)
+						.contentShape(Rectangle())
+#endif
+						.accessibilityElement(children: .combine)
+						.accessibilityAddTraits(.isButton)
 					}
 				}
 
@@ -57,17 +76,14 @@ struct PairConsoleView: View {
 					.keyboardType(.numbersAndPunctuation)
 					.textInputAutocapitalization(.never)
 #endif
-				Button("Find console") { Task { await check() } }
-					.disabled(address.isEmpty || busy)
-				if let found {
-					Label("\(found.hostName ?? found.model) · \(found.model) · \(found.power == .ready ? "On" : "Rest mode")",
-					      systemImage: "checkmark.circle.fill")
-						.foregroundStyle(.green)
+				if found?.address != trimmedAddress || found == nil {
+					Button("Check This Address") { Task { await check() } }
+						.disabled(address.isEmpty || busy)
 				}
 			} header: {
-				Text("Console")
+				stepHeader(1, "Console")
 			} footer: {
-				Text("Scanning finds consoles on this network. Otherwise find the IP on the console under Settings › Network › Connection Status. Giving it a fixed IP in your router keeps this working.")
+				Text("Not listed? Find the IP on the console under Settings › Network › Connection Status. Giving the console a fixed IP in your router keeps pairing working.")
 			}
 
 			Section {
@@ -77,10 +93,14 @@ struct PairConsoleView: View {
 					.textInputAutocapitalization(.never)
 #endif
 #if canImport(WebKit)
-				Button("Sign in to PlayStation Network to fill this in") { showSignIn = true }
+				Button {
+					showSignIn = true
+				} label: {
+					Label("Sign In to PlayStation Network", systemImage: "person.crop.circle.badge.checkmark")
+				}
 #endif
 			} header: {
-				Text("PSN account")
+				stepHeader(2, "PSN account")
 			} footer: {
 #if canImport(WebKit)
 				Text("The base64 account ID of the account signed in on the console, not your Online ID. Signing in only reads the ID; nothing else is stored.")
@@ -91,18 +111,22 @@ struct PairConsoleView: View {
 
 			Section {
 				TextField("8-digit PIN", text: $pin)
+					.font(.body.monospacedDigit())
 #if os(iOS)
 					.keyboardType(.numberPad)
 #endif
 				TextField("Name (optional)", text: $name)
 			} header: {
-				Text("Link Device")
+				stepHeader(3, "Link Device")
 			} footer: {
 				Text("PS5: Settings › System › Remote Play › Link Device. PS4: Settings › Remote Play Connection Settings › Add Device. The PIN is valid for about 5 minutes.")
 			}
 
 			if let error {
-				Section { Text(error).foregroundStyle(.red) }
+				Section {
+					Label(error, systemImage: "exclamationmark.triangle.fill")
+						.foregroundStyle(.orange)
+				}
 			}
 
 			Section {
@@ -110,16 +134,41 @@ struct PairConsoleView: View {
 					Task { await pair() }
 				} label: {
 					HStack {
-						Text("Pair")
-						if busy { Spacer(); ProgressView() }
+						Spacer()
+						if busy {
+							ProgressView()
+						} else {
+							Label("Pair", systemImage: "link")
+								.font(.headline)
+						}
+						Spacer()
 					}
 				}
-				.disabled(address.isEmpty || settings.accountID.isEmpty || pin.filter(\.isNumber).count != 8 || busy)
+				.disabled(!canPair)
 			}
 		}
-		.navigationTitle("Pair a console")
+		.formStyle(.grouped)
+		.navigationTitle("Pair a Console")
+#if os(iOS)
+		.navigationBarTitleDisplayMode(.inline)
+		.sensoryFeedback(.success, trigger: paired)
+#endif
+#if os(macOS)
+		// Fits inside the smallest main window; the form scrolls
+		.frame(minWidth: 520, idealWidth: 560, minHeight: 420, idealHeight: 600)
+#endif
 		.toolbar {
 			ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+#if !os(tvOS)
+			ToolbarItem(placement: .confirmationAction) {
+				Button("Pair") { Task { await pair() } }
+					.disabled(!canPair)
+			}
+#endif
+		}
+		// Most people pair the console that's on this network: look for it straight away
+		.task {
+			if scanned == nil { await scan() }
 		}
 #if canImport(WebKit)
 		.sheet(isPresented: $showSignIn) {
@@ -131,6 +180,22 @@ struct PairConsoleView: View {
 	}
 
 	private var trimmedAddress: String { address.trimmingCharacters(in: .whitespaces) }
+
+	private var canPair: Bool {
+		!trimmedAddress.isEmpty && !settings.accountID.isEmpty && pin.filter(\.isNumber).count == 8 && !busy
+	}
+
+	private func stepHeader(_ number: Int, _ title: LocalizedStringKey) -> some View {
+		HStack(spacing: 8) {
+			Text("\(number)")
+				.font(.caption.weight(.bold))
+				.foregroundStyle(Brand.night)
+				.frame(width: 18, height: 18)
+				.background(Brand.accent, in: Circle())
+				.accessibilityHidden(true)
+			Text(title)
+		}
+	}
 
 	private func choose(_ console: ConsoleStatus) {
 		address = console.address
@@ -171,6 +236,7 @@ struct PairConsoleView: View {
 			let fallbackName = registration.isPS5 ? "PS5" : "PS4"
 			let displayName = name.isEmpty ? (registration.nickname.isEmpty ? fallbackName : registration.nickname) : name
 			store.save(SavedConsole(name: displayName, address: trimmedAddress, registration: registration))
+			paired += 1
 			dismiss()
 		} catch {
 			self.error = error.localizedDescription

@@ -1,3 +1,4 @@
+import ChiakiCore
 import Foundation
 import Observation
 
@@ -21,21 +22,66 @@ final class ConsoleStore {
 	}
 
 	func reload() {
+#if DEBUG
+		if let demo = Self.demoConsoles {
+			consoles = demo
+			return
+		}
+#endif
 		consoles = Keychain.all().values
 			.compactMap { try? JSONDecoder().decode(SavedConsole.self, from: $0) }
 			.sorted { $0.pairedAt < $1.pairedAt }
 	}
 
 	func save(_ console: SavedConsole) {
+#if DEBUG
+		guard Self.demoConsoles == nil else { return }
+#endif
 		guard let data = try? JSONEncoder().encode(console) else { return }
 		Keychain.set(data, for: console.id.uuidString)
 		reload()
 	}
 
 	func delete(_ console: SavedConsole) {
+#if DEBUG
+		guard Self.demoConsoles == nil else { return }
+#endif
 		Keychain.delete(console.id.uuidString)
 		reload()
 	}
+
+#if DEBUG
+	/// UI review and screenshots: launch with `-SlimePlayDemo YES` (and optionally `-SlimePlayDemoAddress <ip>` to
+	/// point the first console at a real one) to show sample consoles without pairing. Never touches the Keychain.
+	private static let demoConsoles: [SavedConsole]? = {
+		guard UserDefaults.standard.bool(forKey: "SlimePlayDemo") else { return nil }
+		func console(_ name: String, _ address: String, ps5: Bool) -> SavedConsole {
+			var host = ChiakiRegisteredHost()
+			host.target = ps5 ? CHIAKI_TARGET_PS5_1 : CHIAKI_TARGET_PS4_10
+			return SavedConsole(name: name, address: address, registration: RegisteredConsole(host))
+		}
+		let address = UserDefaults.standard.string(forKey: "SlimePlayDemoAddress") ?? "192.0.2.10"
+		return [console("Living Room PS5", address, ps5: true), console("Bedroom PS4", "192.0.2.20", ps5: false)]
+	}()
+#endif
+
+	func rename(_ console: SavedConsole, to name: String) {
+		let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !trimmed.isEmpty, trimmed != console.name else { return }
+		var renamed = console
+		renamed.name = trimmed
+		save(renamed)
+	}
+}
+
+/// App-level navigation that menu commands (Mac, iPad keyboard) can drive.
+@Observable
+final class AppRouter {
+	var showPair = false
+	/// Bumped to ask the home screen to reload consoles and re-check their status.
+	var refreshRequests = 0
+	/// True while a stream is on screen; commands that would leave it are disabled.
+	var streaming = false
 }
 
 /// Device-local preferences. Video settings differ per device (iPhone vs Apple TV), so they don't sync.

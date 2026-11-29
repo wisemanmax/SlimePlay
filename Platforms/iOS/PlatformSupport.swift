@@ -113,11 +113,12 @@ final class TouchControls {
 	private func show() {
 		guard controller == nil else { return }
 		let configuration = GCVirtualController.Configuration()
+		// Only elements Apple's touch controller supports: anything else (Menu, Options) makes
+		// GCVirtualController throw and crash the app. Create / PS / Options are in the stream menu instead.
 		configuration.elements = [
 			GCInputLeftThumbstick, GCInputRightThumbstick,
 			GCInputButtonA, GCInputButtonB, GCInputButtonX, GCInputButtonY,
 			GCInputLeftShoulder, GCInputRightShoulder, GCInputLeftTrigger, GCInputRightTrigger,
-			GCInputButtonMenu, GCInputButtonOptions,
 		]
 		let virtual = GCVirtualController(configuration: configuration)
 		virtual.connect()
