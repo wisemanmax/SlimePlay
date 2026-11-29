@@ -1,0 +1,4 @@
+// Copy to Local.xcconfig and fill in your own values.
+// DEVELOPMENT_TEAM: Xcode > Settings > Accounts > your team, or developer.apple.com > Membership.
+DEVELOPMENT_TEAM = XXXXXXXXXX
+BUNDLE_ID_PREFIX = com.wiseforge

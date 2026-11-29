@@ -1,0 +1,5 @@
+// Shared build settings. Your signing details go in Local.xcconfig (ignored by git).
+BUNDLE_ID_PREFIX = com.example
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

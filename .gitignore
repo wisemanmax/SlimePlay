@@ -1,0 +1,8 @@
+build/
+third_party/
+*.xcodeproj/
+Config/Local.xcconfig
+.DS_Store
+xcuserdata/
+Platforms/*/Info.plist
+Platforms/*/*.entitlements
