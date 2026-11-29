@@ -38,7 +38,7 @@ struct PSNSignInView: View {
 			Text(error ?? "")
 		}
 #if os(macOS)
-		.frame(minWidth: 480, minHeight: 640)
+		.frame(minWidth: 480, idealWidth: 520, minHeight: 480, idealHeight: 640)
 #endif
 	}
 

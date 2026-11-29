@@ -3,58 +3,98 @@ import SwiftUI
 struct HomeView: View {
 	let store: ConsoleStore
 	@Bindable var settings: AppSettings
+	@Bindable var router: AppRouter
 	let play: (SavedConsole) -> Void
+
 	@Environment(\.scenePhase) private var scenePhase
-	@State private var showPair = false
 	@State private var showSettings = false
-	/// Bumped when the app comes back to the front, so every row probes its console again.
+	/// Bumped when the app comes back to the front (or on refresh), so every card probes its console again.
 	@State private var refreshToken = 0
 
 	var body: some View {
-		List {
+		Group {
 			if store.consoles.isEmpty {
-				Section {
-					VStack(alignment: .leading, spacing: 8) {
-						Text("No consoles yet").font(.headline)
-						Text("Pair your PS5 or PS4 once and it appears on all your Apple devices through iCloud Keychain.")
-							.foregroundStyle(.secondary)
-						Button("Pair a console") { showPair = true }
-							.buttonStyle(.borderedProminent)
-							.padding(.top, 4)
-					}
-					.padding(.vertical, 8)
-				}
+				emptyState
 			} else {
-				Section("PlayStation") {
-					ForEach(store.consoles) { console in
-						ConsoleRow(console: console, refreshToken: refreshToken, play: play) {
-							store.delete(console)
+				ScrollView {
+					LazyVGrid(columns: [GridItem(.adaptive(minimum: Metrics.cardMinWidth), spacing: Metrics.gridSpacing)],
+					          alignment: .leading, spacing: Metrics.gridSpacing) {
+						ForEach(store.consoles) { console in
+							ConsoleCard(console: console, refreshToken: refreshToken, play: play,
+							            rename: { store.rename(console, to: $0) },
+							            remove: { store.delete(console) })
 						}
 					}
+					.padding(Metrics.screenPadding)
 				}
+#if os(iOS)
+				.refreshable { reloadAll() }
+#endif
 			}
 		}
+		.background(BrandBackground())
 		.navigationTitle("SlimePlay")
-		.toolbar {
-			ToolbarItem {
-				Button { showPair = true } label: { Label("Pair a console", systemImage: "plus") }
-			}
-			ToolbarItem {
-				Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-			}
-		}
-		.sheet(isPresented: $showPair) {
+		.toolbar { toolbar }
+		.sheet(isPresented: $router.showPair) {
 			NavigationStack { PairConsoleView(store: store, settings: settings) }
 		}
+#if !os(macOS)
 		.sheet(isPresented: $showSettings) {
 			NavigationStack { SettingsView(settings: settings) }
 		}
-		.refreshable { reloadAll() }
+#endif
 		// Consoles paired on another device arrive through iCloud Keychain while the app is in the background,
-		// and Apple TV and Mac have no pull-to-refresh, so reload whenever the app comes back.
+		// so reload whenever the app comes back (Apple TV and Mac have no pull-to-refresh).
 		.onChange(of: scenePhase) { _, phase in
 			if phase == .active { reloadAll() }
 		}
+		.onChange(of: router.refreshRequests) { reloadAll() }
+	}
+
+	private var emptyState: some View {
+		ContentUnavailableView {
+			Label {
+				Text("No consoles yet")
+			} icon: {
+				ConsoleIcon(size: Metrics.iconSize * 1.4)
+			}
+		} description: {
+			Text("Pair your PS5 or PS4 once and it appears on all your Apple devices through iCloud Keychain.")
+		} actions: {
+			Button("Pair a Console") { router.showPair = true }
+				.primaryButtonStyle()
+		}
+		.frame(maxWidth: .infinity, maxHeight: .infinity)
+	}
+
+	@ToolbarContentBuilder
+	private var toolbar: some ToolbarContent {
+		ToolbarItem(placement: .primaryAction) {
+			Button { router.showPair = true } label: {
+				Label("Pair a Console", systemImage: "plus")
+			}
+			.help("Pair a PS5 or PS4")
+		}
+#if os(macOS)
+		ToolbarItem {
+			Button { reloadAll() } label: {
+				Label("Refresh", systemImage: "arrow.clockwise")
+			}
+			.help("Check every console's status")
+		}
+		ToolbarItem {
+			SettingsLink {
+				Label("Settings", systemImage: "gearshape")
+			}
+			.help("Settings")
+		}
+#else
+		ToolbarItem(placement: .primaryAction) {
+			Button { showSettings = true } label: {
+				Label("Settings", systemImage: "gearshape")
+			}
+		}
+#endif
 	}
 
 	private func reloadAll() {
@@ -63,57 +103,174 @@ struct HomeView: View {
 	}
 }
 
-private struct ConsoleRow: View {
+/// One paired console: live status, the main action (Play, or Wake & Play in rest mode) and a menu.
+/// Apple TV shows the whole card as one focusable button with the other actions on long-press.
+private struct ConsoleCard: View {
 	let console: SavedConsole
 	let refreshToken: Int
 	let play: (SavedConsole) -> Void
-	let delete: () -> Void
+	let rename: (String) -> Void
+	let remove: () -> Void
+
 	@State private var status: ConsoleStatus?
 	@State private var checking = false
 	@State private var waking = false
 	@State private var message: String?
+	@State private var confirmingRemove = false
+	@State private var renaming = false
+	@State private var newName = ""
+
+	private var model: String { console.registration.isPS5 ? "PS5" : "PS4" }
 
 	var body: some View {
-		HStack(spacing: 14) {
-			Image(systemName: "gamecontroller.fill")
-				.font(.title2)
-				.frame(width: 36)
-			VStack(alignment: .leading, spacing: 3) {
-				Text(console.name).font(.headline)
-				Text("\(console.address) · \(statusText)")
-					.font(.caption)
-					.foregroundStyle(.secondary)
-				if let message {
-					Text(message).font(.caption).foregroundStyle(.orange)
-				}
+		card
+			.contextMenu { menuItems }
+			.confirmationDialog("Remove \(console.name)?", isPresented: $confirmingRemove, titleVisibility: .visible) {
+				Button("Remove", role: .destructive, action: remove)
+				Button("Cancel", role: .cancel) {}
+			} message: {
+				Text("It's removed from all your devices. You'll need the console's PIN to pair it again.")
 			}
-			Spacer()
-			if waking {
-				ProgressView()
-			} else if status?.power == .standby {
-				Button("Wake & Play") { Task { await wakeAndPlay() } }
-					.buttonStyle(.bordered)
-			} else {
-				Button("Play") { play(console) }
-					.buttonStyle(.borderedProminent)
+			.alert("Rename Console", isPresented: $renaming) {
+				TextField("Name", text: $newName)
+				Button("Save") { rename(newName) }
+				Button("Cancel", role: .cancel) {}
 			}
-		}
-		.padding(.vertical, 4)
-		.contextMenu {
-			Button("Check status") { Task { await refresh() } }
-			Button("Wake") { Task { await wake() } }
-			Button("Remove", role: .destructive, action: delete)
-		}
-		.task(id: refreshToken) { await refresh(retry: true) }
+			.task(id: refreshToken) { await monitor() }
 	}
 
-	private var statusText: String {
-		if checking && status == nil { return "Checking…" }
+	@ViewBuilder
+	private var card: some View {
+#if os(tvOS)
+		Button(action: primaryAction) {
+			content
+				.padding(Metrics.cardPadding)
+				.frame(maxWidth: .infinity, alignment: .leading)
+		}
+		.buttonStyle(.card)
+		.disabled(waking)
+		.accessibilityHint(statusKind == .rest ? "Wakes the console, then starts streaming" : "Starts streaming")
+#else
+		content
+			.padding(Metrics.cardPadding)
+			.frame(maxWidth: .infinity, alignment: .leading)
+			.panel()
+#endif
+	}
+
+	private var content: some View {
+		HStack(spacing: 14) {
+			ConsoleIcon()
+			VStack(alignment: .leading, spacing: 4) {
+				Text(console.name)
+					.font(.headline)
+					.lineLimit(1)
+				HStack(spacing: 8) {
+					ModelBadge(model: model)
+					ConsoleStatusLabel(kind: statusKind)
+				}
+				Text(console.address)
+					.font(.caption.monospacedDigit())
+					.foregroundStyle(.tertiary)
+				if let message {
+					Text(message)
+						.font(.caption)
+						.foregroundStyle(.orange)
+						.fixedSize(horizontal: false, vertical: true)
+				}
+			}
+			.accessibilityElement(children: .combine)
+			.layoutPriority(1)
+			Spacer(minLength: 8)
+			trailing
+		}
+	}
+
+	@ViewBuilder
+	private var trailing: some View {
+		if waking {
+			ProgressView()
+				.accessibilityLabel("Waking the console")
+		} else {
+#if os(tvOS)
+			Label(statusKind == .rest ? "Wake & Play" : "Play", systemImage: statusKind == .rest ? "power" : "play.fill")
+				.font(.callout.weight(.semibold))
+				.foregroundStyle(.secondary)
+#else
+			HStack(spacing: 6) {
+				// Full label when there's room, icon only on narrow cards (iPhone in portrait)
+				ViewThatFits(in: .horizontal) {
+					primaryButton(iconOnly: false)
+					primaryButton(iconOnly: true)
+				}
+				Menu {
+					menuItems
+				} label: {
+					Image(systemName: "ellipsis.circle")
+						.font(.title3)
+						.foregroundStyle(.secondary)
+						.frame(minWidth: 32, minHeight: 32)
+						.contentShape(Rectangle())
+				}
+				.menuIndicator(.hidden)
+#if os(macOS)
+				.menuStyle(.borderlessButton)
+				.fixedSize()
+#endif
+				.accessibilityLabel("More actions for \(console.name)")
+			}
+#endif
+		}
+	}
+
+	private func primaryButton(iconOnly: Bool) -> some View {
+		Button(action: primaryAction) {
+			Label(statusKind == .rest ? "Wake & Play" : "Play", systemImage: statusKind == .rest ? "power" : "play.fill")
+				.labelStyle(iconOnly ? AnyLabelStyle(.iconOnly) : AnyLabelStyle(.titleAndIcon))
+				.lineLimit(1)
+				.fixedSize()
+		}
+		.primaryButtonStyle()
+		.accessibilityLabel(statusKind == .rest ? "Wake and play \(console.name)" : "Play \(console.name)")
+	}
+
+	@ViewBuilder
+	private var menuItems: some View {
+		Button("Check Status", systemImage: "arrow.clockwise") { Task { await refresh() } }
+		Button("Wake", systemImage: "power") { Task { await wake() } }
+		Button("Rename…", systemImage: "pencil") {
+			newName = console.name
+			renaming = true
+		}
+		Divider()
+		Button("Remove…", systemImage: "trash", role: .destructive) { confirmingRemove = true }
+	}
+
+	private var statusKind: ConsoleStatusLabel.Kind {
+		if checking && status == nil { return .checking }
 		switch status?.power {
-		case .ready: return status?.runningApp.map { "On · \($0)" } ?? "On"
-		case .standby: return "Rest mode"
-		case .unknown: return "Unknown"
-		case nil: return "Not found"
+		case .ready: return .on(app: status?.runningApp)
+		case .standby: return .rest
+		case .unknown: return .unknown
+		case nil: return .offline
+		}
+	}
+
+	private func primaryAction() {
+		if statusKind == .rest {
+			Task { await wakeAndPlay() }
+		} else {
+			play(console)
+		}
+	}
+
+	/// Checks now, then every 20 s while the card is on screen, so the status stays current.
+	private func monitor() async {
+		await refresh(retry: true)
+		while !Task.isCancelled {
+			try? await Task.sleep(for: .seconds(20))
+			guard !Task.isCancelled else { return }
+			await refresh()
 		}
 	}
 
@@ -122,12 +279,14 @@ private struct ConsoleRow: View {
 	private func refresh(retry: Bool = false) async {
 		checking = true
 		defer { checking = false }
-		status = try? await ConsoleProbe.probe(address: console.address)
-		if status == nil, retry {
+		var result = try? await ConsoleProbe.probe(address: console.address)
+		if result == nil, retry {
 			try? await Task.sleep(for: .seconds(3))
 			guard !Task.isCancelled else { return }
-			status = try? await ConsoleProbe.probe(address: console.address)
+			result = try? await ConsoleProbe.probe(address: console.address)
 		}
+		status = result
+		if result != nil { message = nil }
 	}
 
 	private func wake() async {
@@ -139,7 +298,7 @@ private struct ConsoleRow: View {
 		}
 	}
 
-	/// Sends the wake packet, then polls until the PS5 reports it's on (usually 10–20 s).
+	/// Sends the wake packet, then polls until the console reports it's on (usually 10–20 s).
 	private func wakeAndPlay() async {
 		waking = true
 		defer { waking = false }

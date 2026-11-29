@@ -7,6 +7,8 @@ struct StreamView: View {
 	let session: PSSession
 	@Bindable var settings: AppSettings
 	let close: () -> Void
+	/// Starts a fresh session with the same console (after a disconnect).
+	let reconnect: () -> Void
 
 	@Environment(\.scenePhase) private var scenePhase
 	@State private var showMenu = false
@@ -36,16 +38,24 @@ struct StreamView: View {
 				Button { openMenu() } label: {
 					Image(systemName: "ellipsis")
 						.font(.headline)
-						.padding(10)
-						.background(.black.opacity(0.35), in: Circle())
+						.foregroundStyle(.white)
+						.frame(width: 40, height: 40)
+						.background(.black.opacity(0.4), in: Circle())
+						.contentShape(Circle())
 				}
+				.accessibilityLabel("Stream menu")
 				.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
 				.padding()
 			}
 #endif
 
 			if showMenu {
+				Color.black.opacity(0.35)
+					.ignoresSafeArea()
+					.onTapGesture { closeMenu() }
+					.accessibilityHidden(true)
 				StreamMenu(session: session, settings: settings, resume: closeMenu, leave: leave)
+					.transition(.scale(scale: 0.96).combined(with: .opacity))
 			}
 		}
 #if os(iOS)
@@ -87,6 +97,7 @@ struct StreamView: View {
 			touch.stop()
 		}
 		.onChange(of: scenePhase) { _, phase in handle(phase) }
+		.animation(.easeOut(duration: 0.18), value: showMenu)
 		.onChange(of: showMenu) { updateKeyboardCapture() }
 		.onChange(of: session.state) { updateKeyboardCapture() }
 	}
@@ -95,40 +106,92 @@ struct StreamView: View {
 	private var stateOverlay: some View {
 		switch session.state {
 		case .connecting, .reconnecting:
-			VStack(spacing: 12) {
+			OverlayCard {
+				ConsoleIcon()
+				VStack(spacing: 6) {
+					Text(session.state == .reconnecting ? "Reconnecting to \(session.title)…" : "Connecting to \(session.title)…")
+						.font(.headline)
+					if session.attempt > 1 || session.state == .reconnecting {
+						Text("Attempt \(min(session.attempt + (session.state == .reconnecting ? 1 : 0), PSSession.maxAttempts)) of \(PSSession.maxAttempts)")
+							.font(.subheadline)
+							.foregroundStyle(.secondary)
+					}
+				}
 				ProgressView()
-				Text(session.state == .reconnecting ? "Reconnecting to \(session.title)…" : "Connecting to \(session.title)…")
-					.foregroundStyle(.secondary)
-				Button("Cancel", action: leaveNow)
+				Button("Cancel", role: .cancel, action: leaveNow)
 			}
 		case .loginPIN(let incorrect):
-			VStack(spacing: 12) {
-				Text(incorrect ? "Wrong passcode, try again" : "Enter the console's login passcode")
-					.font(.headline)
+			OverlayCard {
+				Image(systemName: incorrect ? "lock.trianglebadge.exclamationmark.fill" : "lock.fill")
+					.font(.largeTitle)
+					.foregroundStyle(incorrect ? .orange : .secondary)
+					.accessibilityHidden(true)
+				VStack(spacing: 6) {
+					Text(incorrect ? "Wrong passcode" : "Enter the console's passcode")
+						.font(.headline)
+					Text(incorrect ? "Check it and try again." : "This console asks for a passcode when someone signs in.")
+						.font(.subheadline)
+						.foregroundStyle(.secondary)
+				}
 				SecureField("Passcode", text: $pin)
-					.frame(maxWidth: 240)
+					.font(.body.monospacedDigit())
+#if !os(tvOS)
+					.textFieldStyle(.roundedBorder)
+#endif
+					.frame(maxWidth: 260)
 #if os(iOS)
 					.keyboardType(.numberPad)
 #endif
-				Button("Continue") {
-					session.submitLoginPIN(pin)
-					pin = ""
+					.onSubmit(submitPIN)
+				HStack(spacing: 12) {
+					Button("Cancel", role: .cancel, action: leaveNow)
+					Button("Continue", action: submitPIN)
+						.primaryButtonStyle()
+						.disabled(pin.isEmpty)
+#if os(macOS)
+						.keyboardShortcut(.defaultAction)
+#endif
 				}
-				.buttonStyle(.borderedProminent)
 			}
-			.padding(24)
-			.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
 		case .ended(let message):
-			VStack(spacing: 12) {
-				Text(message == nil ? "Stream ended" : "Disconnected").font(.headline)
-				if let message { Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center) }
-				Button("Back", action: leaveNow).buttonStyle(.borderedProminent)
+			OverlayCard {
+				Image(systemName: message == nil ? "checkmark.circle.fill" : "wifi.exclamationmark")
+					.font(.system(size: 44))
+					.foregroundStyle(message == nil ? Brand.accent : .orange)
+					.accessibilityHidden(true)
+				VStack(spacing: 6) {
+					Text(message == nil ? "Stream ended" : "Disconnected from \(session.title)")
+						.font(.headline)
+					if let message {
+						Text(message)
+							.font(.subheadline)
+							.foregroundStyle(.secondary)
+							.fixedSize(horizontal: false, vertical: true)
+					}
+				}
+				HStack(spacing: 12) {
+					Button("Back", action: leaveNow)
+					Button {
+						session.stop()
+						reconnect()
+					} label: {
+						Label("Reconnect", systemImage: "arrow.clockwise")
+					}
+					.primaryButtonStyle()
+#if os(macOS)
+					.keyboardShortcut(.defaultAction)
+#endif
+				}
 			}
-			.padding(24)
-			.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
 		case .streaming:
 			EmptyView()
 		}
+	}
+
+	private func submitPIN() {
+		guard !pin.isEmpty else { return }
+		session.submitLoginPIN(pin)
+		pin = ""
 	}
 
 	private func handle(_ phase: ScenePhase) {
@@ -189,20 +252,79 @@ private struct StreamMenu: View {
 	let leave: (_ sleepConsole: Bool) -> Void
 
 	var body: some View {
-		VStack(spacing: 14) {
-			Text(session.title).font(.headline)
-			Button("Resume", action: resume).buttonStyle(.borderedProminent)
-			Button("PS button") {
-				resume()
-				session.pressPS()
+		OverlayCard {
+			VStack(spacing: 4) {
+				Text(session.title).font(.title3.weight(.semibold))
+				if let subtitle {
+					Text(subtitle)
+						.font(.subheadline.monospacedDigit())
+						.foregroundStyle(.secondary)
+				}
 			}
-			Toggle("Latency stats", isOn: $settings.showHUD)
-				.frame(maxWidth: 280)
-			Button("Put console in rest mode") { leave(true) }
-			Button("Disconnect", role: .destructive) { leave(false) }
+			Button(action: resume) {
+				Label("Resume", systemImage: "play.fill")
+					.frame(maxWidth: .infinity)
+			}
+			.primaryButtonStyle()
+#if os(macOS)
+			.keyboardShortcut(.defaultAction)
+#endif
+			VStack(spacing: 10) {
+				// The controller's centre buttons, for touch controls and pads that lack them
+				HStack(spacing: 10) {
+					centreButton("Create", systemImage: "square.and.arrow.up") { session.press(.view) }
+					centreButton("PS", systemImage: "house.fill") { session.pressPS() }
+					centreButton("Options", systemImage: "line.3.horizontal") { session.press(.menu) }
+				}
+				Toggle(isOn: $settings.showHUD) {
+					Label("Latency Stats", systemImage: "gauge.with.dots.needle.33percent")
+				}
+#if !os(tvOS)
+				.toggleStyle(.switch)
+#endif
+				.padding(.horizontal, 4)
+				Divider()
+				menuButton("Put Console in Rest Mode", systemImage: "moon.fill") { leave(true) }
+				menuButton("Disconnect", systemImage: "xmark.circle.fill", role: .destructive) { leave(false) }
+			}
 		}
-		.padding(28)
-		.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+	}
+
+	/// e.g. "1920×1080 · 60 fps · HDR"
+	private var subtitle: String? {
+		guard let stats = session.stats, stats.streamWidth > 0 else { return nil }
+		var parts = ["\(stats.streamWidth)×\(stats.streamHeight)", "\(stats.presentedFPS) fps"]
+		if stats.hdr { parts.append("HDR") }
+		return parts.joined(separator: " · ")
+	}
+
+	/// Closes the menu, then taps the button so it reaches the game rather than the paused pad.
+	private func centreButton(_ title: LocalizedStringKey, systemImage: String, action: @escaping () -> Void) -> some View {
+		Button {
+			resume()
+			action()
+		} label: {
+			VStack(spacing: 4) {
+				Image(systemName: systemImage)
+				Text(title).font(.caption)
+			}
+			.frame(maxWidth: .infinity)
+		}
+		.buttonStyle(.bordered)
+	}
+
+	private func menuButton(_ title: LocalizedStringKey, systemImage: String, role: ButtonRole? = nil,
+	                        action: @escaping () -> Void) -> some View {
+		Button(role: role, action: action) {
+			Label(title, systemImage: systemImage)
+				.frame(maxWidth: .infinity, alignment: .leading)
+		}
+#if os(tvOS)
+		.buttonStyle(.bordered)
+#else
+		.buttonStyle(.bordered)
+		.controlSize(.large)
+#endif
 	}
 }
 
@@ -221,10 +343,13 @@ struct LatencyHUD: View {
 				Text("Audio gaps \(stats.audioUnderruns) · trimmed \(stats.audioDroppedMs) ms")
 			}
 		}
-		.font(.system(size: 11, weight: .medium, design: .monospaced))
+		// caption2 scales per platform (larger on a TV across the room) and with Dynamic Type
+		.font(.caption2.monospaced().weight(.medium))
 		.foregroundStyle(.white)
 		.padding(8)
-		.background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+		.background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+		.accessibilityElement(children: .combine)
+		.accessibilityLabel("Latency stats")
 	}
 
 	private var videoLine: String {

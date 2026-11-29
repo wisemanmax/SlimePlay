@@ -187,6 +187,11 @@ final class PSSession: StreamBackend, Identifiable {
 		input.tap(.home)
 	}
 
+	/// On-screen Create / Options buttons (the touch controller has neither).
+	func press(_ button: GamepadButtons) {
+		input.tap(button)
+	}
+
 	/// App lifecycle, main thread. Inactive: the console sees a neutral pad and nothing is drawn.
 	/// Active again: the decoder is rebuilt if needed and a keyframe requested, since frames were skipped.
 	func setAppActive(_ active: Bool) {
@@ -409,6 +414,27 @@ final class PSSession: StreamBackend, Identifiable {
 		}
 	}
 
+	/// What to tell people for the failures they can do something about.
+	private static func advice(for reason: ChiakiQuitReason) -> String? {
+		switch reason {
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN, CHIAKI_QUIT_REASON_SESSION_REQUEST_CONNECTION_REFUSED,
+		     CHIAKI_QUIT_REASON_CTRL_CONNECT_FAILED, CHIAKI_QUIT_REASON_CTRL_CONNECTION_REFUSED:
+			"Couldn't reach the console. Check that it's on or in rest mode, has Remote Play enabled, and is on the same network (or reachable through your VPN)."
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE:
+			"Another device is already using Remote Play on this console. Disconnect it and try again."
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_CRASH:
+			"Remote Play stopped on the console. Try again in a moment."
+		case CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH:
+			"The console needs a system software update for Remote Play."
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED:
+			"The console ended the stream. This can happen when the network drops or another device takes over."
+		case CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN:
+			"The connection to the console was lost."
+		default:
+			nil
+		}
+	}
+
 	private func handle(_ event: ChiakiEvent) {
 		switch event.type {
 		case CHIAKI_EVENT_CONNECTED:
@@ -451,8 +477,9 @@ final class PSSession: StreamBackend, Identifiable {
 			let isError = chiaki_quit_reason_is_error(quit.reason)
 			var message: String?
 			if isError {
-				message = String(cString: chiaki_quit_reason_string(quit.reason))
-				if let detail = quit.reason_str { message! += "\n" + String(cString: detail) }
+				var detail = String(cString: chiaki_quit_reason_string(quit.reason))
+				if let extra = quit.reason_str { detail += " · " + String(cString: extra) }
+				message = Self.advice(for: quit.reason).map { "\($0)\n\nDetails: \(detail)" } ?? detail
 			}
 			// Retrying won't help when another device is streaming or the console needs an update
 			let retryable = isError
