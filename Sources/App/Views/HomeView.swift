@@ -4,8 +4,11 @@ struct HomeView: View {
 	let store: ConsoleStore
 	@Bindable var settings: AppSettings
 	let play: (SavedConsole) -> Void
+	@Environment(\.scenePhase) private var scenePhase
 	@State private var showPair = false
 	@State private var showSettings = false
+	/// Bumped when the app comes back to the front, so every row probes its console again.
+	@State private var refreshToken = 0
 
 	var body: some View {
 		List {
@@ -13,9 +16,9 @@ struct HomeView: View {
 				Section {
 					VStack(alignment: .leading, spacing: 8) {
 						Text("No consoles yet").font(.headline)
-						Text("Pair your PS5 once and it appears on all your Apple devices through iCloud Keychain.")
+						Text("Pair your PS5 or PS4 once and it appears on all your Apple devices through iCloud Keychain.")
 							.foregroundStyle(.secondary)
-						Button("Pair a PS5") { showPair = true }
+						Button("Pair a console") { showPair = true }
 							.buttonStyle(.borderedProminent)
 							.padding(.top, 4)
 					}
@@ -24,7 +27,7 @@ struct HomeView: View {
 			} else {
 				Section("PlayStation") {
 					ForEach(store.consoles) { console in
-						ConsoleRow(console: console, play: play) {
+						ConsoleRow(console: console, refreshToken: refreshToken, play: play) {
 							store.delete(console)
 						}
 					}
@@ -34,7 +37,7 @@ struct HomeView: View {
 		.navigationTitle("SlimePlay")
 		.toolbar {
 			ToolbarItem {
-				Button { showPair = true } label: { Label("Pair PS5", systemImage: "plus") }
+				Button { showPair = true } label: { Label("Pair a console", systemImage: "plus") }
 			}
 			ToolbarItem {
 				Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
@@ -46,12 +49,23 @@ struct HomeView: View {
 		.sheet(isPresented: $showSettings) {
 			NavigationStack { SettingsView(settings: settings) }
 		}
-		.refreshable { store.reload() }
+		.refreshable { reloadAll() }
+		// Consoles paired on another device arrive through iCloud Keychain while the app is in the background,
+		// and Apple TV and Mac have no pull-to-refresh, so reload whenever the app comes back.
+		.onChange(of: scenePhase) { _, phase in
+			if phase == .active { reloadAll() }
+		}
+	}
+
+	private func reloadAll() {
+		store.reload()
+		refreshToken += 1
 	}
 }
 
 private struct ConsoleRow: View {
 	let console: SavedConsole
+	let refreshToken: Int
 	let play: (SavedConsole) -> Void
 	let delete: () -> Void
 	@State private var status: ConsoleStatus?
@@ -90,7 +104,7 @@ private struct ConsoleRow: View {
 			Button("Wake") { Task { await wake() } }
 			Button("Remove", role: .destructive, action: delete)
 		}
-		.task { await refresh() }
+		.task(id: refreshToken) { await refresh(retry: true) }
 	}
 
 	private var statusText: String {
@@ -103,10 +117,17 @@ private struct ConsoleRow: View {
 		}
 	}
 
-	private func refresh() async {
+	/// retry: on first launch the probe can be lost while iOS shows the Local Network prompt, so a miss
+	/// is tried once more after a moment.
+	private func refresh(retry: Bool = false) async {
 		checking = true
+		defer { checking = false }
 		status = try? await ConsoleProbe.probe(address: console.address)
-		checking = false
+		if status == nil, retry {
+			try? await Task.sleep(for: .seconds(3))
+			guard !Task.isCancelled else { return }
+			status = try? await ConsoleProbe.probe(address: console.address)
+		}
 	}
 
 	private func wake() async {
@@ -131,6 +152,6 @@ private struct ConsoleRow: View {
 				return
 			}
 		}
-		message = "The PS5 didn't wake up. Is “Stay connected to the internet” on in its rest mode settings?"
+		message = "The console didn't wake up. Is “Stay connected to the internet” on in its rest mode settings?"
 	}
 }

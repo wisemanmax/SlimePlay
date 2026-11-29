@@ -25,6 +25,10 @@ final class AnnexBPacketizer {
 	private var vps: Data?
 	private var sps: Data?
 	private var pps: Data?
+	/// HEVC HDR10 SEI payloads (SMPTE ST 2086 mastering display, 24 bytes; content light level, 4 bytes).
+	/// Same big-endian layout CoreMedia's format-description extensions and CAEDRMetadata expect.
+	private var masteringDisplay: Data?
+	private var contentLightLevel: Data?
 	private var scratch = Data()
 
 	init(codec: VideoCodec) {
@@ -49,6 +53,10 @@ final class AnnexBPacketizer {
 				if update(&sps, nal) { parametersChanged = true }
 			case (true, 34), (false, 8):
 				if update(&pps, nal) { parametersChanged = true }
+			case (true, 39):
+				// Prefix SEI: pick up HDR10 metadata, and still pass the NAL to the decoder.
+				if parseHDRMetadata(nal) { parametersChanged = true }
+				fallthrough
 			default:
 				// AVCC/HVCC: a 4-byte big-endian length instead of a start code
 				var length = UInt32(nal.count).bigEndian
@@ -76,6 +84,55 @@ final class AnnexBPacketizer {
 		vps = nil
 		sps = nil
 		pps = nil
+		masteringDisplay = nil
+		contentLightLevel = nil
+	}
+
+	/// Reads mastering-display (payload type 137) and content-light-level (144) messages from an HEVC SEI NAL.
+	/// Returns true if either changed.
+	private func parseHDRMetadata(_ nal: UnsafeBufferPointer<UInt8>) -> Bool {
+		guard nal.count > 2 else { return false }
+		// Strip emulation-prevention bytes (00 00 03 → 00 00) after the 2-byte NAL header
+		var rbsp: [UInt8] = []
+		rbsp.reserveCapacity(nal.count)
+		var zeros = 0
+		for byte in nal.dropFirst(2) {
+			if zeros >= 2 && byte == 3 {
+				zeros = 0
+				continue
+			}
+			zeros = byte == 0 ? zeros + 1 : 0
+			rbsp.append(byte)
+		}
+
+		func readValue(_ i: inout Int) -> Int? {
+			var value = 0
+			while i < rbsp.count && rbsp[i] == 0xFF {
+				value += 255
+				i += 1
+			}
+			guard i < rbsp.count else { return nil }
+			value += Int(rbsp[i])
+			i += 1
+			return value
+		}
+
+		var changed = false
+		var i = 0
+		// Stop at the rbsp trailing bits (a lone 0x80)
+		while i < rbsp.count, !(i == rbsp.count - 1 && rbsp[i] == 0x80) {
+			guard let type = readValue(&i), let size = readValue(&i), i + size <= rbsp.count else { break }
+			let payload = Data(rbsp[i..<(i + size)])
+			if type == 137, size == 24, masteringDisplay != payload {
+				masteringDisplay = payload
+				changed = true
+			} else if type == 144, size == 4, contentLightLevel != payload {
+				contentLightLevel = payload
+				changed = true
+			}
+			i += size
+		}
+		return changed
 	}
 
 	private func update(_ slot: inout Data?, _ nal: UnsafeBufferPointer<UInt8>) -> Bool {
@@ -95,6 +152,17 @@ final class AnnexBPacketizer {
 			sets = [sps, pps]
 		}
 
+		var extensions: [CFString: Any] = [:]
+		if codec == .hevc {
+			if let masteringDisplay {
+				extensions[kCMFormatDescriptionExtension_MasteringDisplayColorVolume] = masteringDisplay as CFData
+			}
+			if let contentLightLevel {
+				extensions[kCMFormatDescriptionExtension_ContentLightLevelInfo] = contentLightLevel as CFData
+			}
+		}
+		let extensionDictionary = extensions.isEmpty ? nil : extensions as CFDictionary
+
 		let joined = sets.reduce(Data(), +)
 		return joined.withUnsafeBytes { raw -> CMVideoFormatDescription? in
 			guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
@@ -110,7 +178,7 @@ final class AnnexBPacketizer {
 				? CMVideoFormatDescriptionCreateFromHEVCParameterSets(
 					allocator: kCFAllocatorDefault, parameterSetCount: sets.count,
 					parameterSetPointers: pointers, parameterSetSizes: sizes,
-					nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &description)
+					nalUnitHeaderLength: 4, extensions: extensionDictionary, formatDescriptionOut: &description)
 				: CMVideoFormatDescriptionCreateFromH264ParameterSets(
 					allocator: kCFAllocatorDefault, parameterSetCount: sets.count,
 					parameterSetPointers: pointers, parameterSetSizes: sizes,

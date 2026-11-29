@@ -30,9 +30,11 @@ final class MetalHostController: GCEventViewController {
 		CATransaction.setDisableActions(true)
 		presenter.layer.frame = view.bounds
 		// On an Apple TV 4K in a 4K mode this is 3840×2160: MetalFX upscales into it.
-		let scale = view.window?.screen.nativeScale ?? 1
+		let screen = view.window?.screen
+		let scale = screen?.nativeScale ?? 1
 		presenter.layer.contentsScale = scale
 		presenter.updateDrawableSize(CGSize(width: view.bounds.width * scale, height: view.bounds.height * scale))
+		if let screen { presenter.setDisplayRate(screen.maximumFramesPerSecond) }
 		CATransaction.commit()
 	}
 }
@@ -54,7 +56,8 @@ enum PlatformSupport {
 	}
 
 	/// Asks the TV to switch to the stream's dynamic range and frame rate (needs Settings › Video and Audio ›
-	/// Match Content turned on). Pass nil to go back to the user's default mode.
+	/// Match Content turned on). Pass nil to go back to the user's default mode. The format should come from
+	/// the decoded image so it carries the transfer function (PQ for HDR).
 	static func matchDisplay(format: CMVideoFormatDescription?, fps: Int) {
 		let window = UIApplication.shared.connectedScenes
 			.compactMap { ($0 as? UIWindowScene)?.windows.first }
@@ -66,10 +69,18 @@ enum PlatformSupport {
 			manager.preferredDisplayCriteria = nil
 		}
 	}
+
+	/// True when the Apple TV is connected to an HDR-capable TV and its settings allow HDR.
+	static var displaySupportsHDR: Bool {
+		AVPlayer.eligibleForHDRPlayback
+	}
+
+	/// Mac only.
+	static func captureKeyboard(_ on: Bool, onEscape: (() -> Void)? = nil) {}
 }
 
+/// There's no on-screen controller on tvOS (GCVirtualController is iOS-only).
 final class TouchControls {
-	func show() {}
-	func hide() {}
-	var hasPhysicalController: Bool { true }
+	func start(enabled: Bool) {}
+	func stop() {}
 }

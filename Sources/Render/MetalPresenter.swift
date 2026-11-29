@@ -8,9 +8,10 @@ import simd
 /// Low-latency presenter: decoded frame → (optional MetalFX upscale) → CAMetalLayer.
 ///
 /// Latency rules it follows:
-/// - Newest frame wins. If a frame arrives while the previous one is still waiting for a drawable,
-///   the older one is dropped instead of queued. No frame is ever held in reserve.
+/// - Newest frame wins. The render queue waits for a drawable first and only then takes the latest decoded
+///   frame, so a frame that arrived during the wait replaces the older one. No frame is ever held in reserve.
 /// - Frames are rendered the moment they decode, not on a display-link tick.
+/// - At most one present is queued behind the one on screen when the display isn't much faster than the stream.
 /// - The image is sampled straight from VideoToolbox's IOSurface (no CPU copy).
 /// - On Mac, V-Sync can be turned off for the lowest possible latency (at the cost of tearing).
 final class MetalPresenter: @unchecked Sendable {
@@ -19,6 +20,8 @@ final class MetalPresenter: @unchecked Sendable {
 		var allowHDR = true
 		/// macOS only: present immediately instead of waiting for the display refresh.
 		var vsyncOff = false
+		/// Frame rate the console sends; used to pick how many drawables to allow.
+		var streamFPS = 60
 	}
 
 	let layer = CAMetalLayer()
@@ -29,7 +32,8 @@ final class MetalPresenter: @unchecked Sendable {
 	private(set) var lastOutputSize = CGSize.zero
 	private(set) var lastUpscaler = "Off"
 	private(set) var lastHDR = false
-	/// Latest format description, so tvOS can switch the TV's HDR / frame-rate mode.
+	/// Latest format description (with colour info from the decoded image), so tvOS can switch the TV's
+	/// HDR / frame-rate mode.
 	var onFormat: ((CMVideoFormatDescription, Bool) -> Void)?
 
 	private let device: MTLDevice
@@ -43,11 +47,15 @@ final class MetalPresenter: @unchecked Sendable {
 	private let renderQueue = DispatchQueue(label: "SlimePlay.render", qos: .userInteractive)
 	private var options = Options()
 	private var layerIsHDR = false
+	/// Format whose HDR10 metadata the layer currently carries.
+	private var hdrFormat: CMVideoFormatDescription?
 	private var reportedFormat: CMVideoFormatDescription?
 
 	private struct Mailbox {
 		var pending: VideoDecoder.Frame?
 		var busy = false
+		/// false while the app is inactive or in the background: frames are dropped instead of drawn.
+		var active = true
 	}
 	private let mailbox = OSAllocatedUnfairLock(uncheckedState: Mailbox())
 
@@ -87,9 +95,26 @@ final class MetalPresenter: @unchecked Sendable {
 		layer.drawableSize = size
 	}
 
+	/// Call on the main thread with the screen's maximum refresh rate. Two drawables (one on screen, one being
+	/// drawn) unless the display runs at least 1.5x the stream rate; three would let presents queue up a
+	/// refresh late on a 60 Hz screen.
+	func setDisplayRate(_ hz: Int) {
+		guard hz > 0 else { return }
+		layer.maximumDrawableCount = Double(hz) < 1.5 * Double(options.streamFPS) ? 2 : 3
+	}
+
+	/// Stops drawing while the app is inactive or in the background. Any thread.
+	func setActive(_ active: Bool) {
+		mailbox.withLockUnchecked { box in
+			box.active = active
+			if !active { box.pending = nil }
+		}
+	}
+
 	/// Called on a VideoToolbox thread for every decoded frame.
 	func enqueue(_ frame: VideoDecoder.Frame) {
 		let schedule = mailbox.withLockUnchecked { box -> Bool in
+			guard box.active else { return false }
 			if box.pending != nil { meter.countReplaced() }
 			box.pending = frame
 			if box.busy { return false }
@@ -102,33 +127,38 @@ final class MetalPresenter: @unchecked Sendable {
 	}
 
 	private func drain() {
-		while let frame = mailbox.withLockUnchecked({ box -> VideoDecoder.Frame? in
-			let next = box.pending
-			box.pending = nil
-			if next == nil { box.busy = false }
-			return next
-		}) {
-			autoreleasepool { render(frame) }
+		while true {
+			// Wait for a drawable first, then take the newest frame: one that decoded during the wait wins.
+			let drawable = layer.nextDrawable()
+			guard let frame = mailbox.withLockUnchecked({ box -> VideoDecoder.Frame? in
+				let next = box.active ? box.pending : nil
+				box.pending = nil
+				if next == nil { box.busy = false }
+				return next
+			}) else { return }
+			autoreleasepool { render(frame, on: drawable) }
 		}
 	}
 
 	// MARK: - Rendering (render queue)
 
-	private func render(_ frame: VideoDecoder.Frame) {
+	private func render(_ frame: VideoDecoder.Frame, on drawable: CAMetalDrawable?) {
 		let pixelBuffer = frame.pixelBuffer
 		let width = CVPixelBufferGetWidth(pixelBuffer)
 		let height = CVPixelBufferGetHeight(pixelBuffer)
 		let color = ColorInfo(pixelBuffer)
 		let wantHDR = color.isPQ && options.allowHDR
-		reportFormatIfNeeded(frame.formatDescription, hdr: wantHDR)
-		if wantHDR != layerIsHDR {
-			// Layer format changes happen on the main thread; keep rendering in the current mode meanwhile.
+		reportFormatIfNeeded(frame, hdr: wantHDR)
+		if wantHDR != layerIsHDR || (wantHDR && frame.formatDescription !== hdrFormat) {
+			// Layer format and HDR metadata change on the main thread; keep rendering in the current mode meanwhile.
 			layerIsHDR = wantHDR
-			DispatchQueue.main.async { [layer] in Self.configure(layer, hdr: wantHDR) }
+			hdrFormat = wantHDR ? frame.formatDescription : nil
+			let format = hdrFormat
+			DispatchQueue.main.async { [layer] in Self.configure(layer, hdr: wantHDR, format: format) }
 		}
 
-		guard let planes = textures(for: pixelBuffer),
-		      let drawable = layer.nextDrawable(),
+		guard let drawable,
+		      let planes = textures(for: pixelBuffer),
 		      let commandBuffer = queue.makeCommandBuffer() else { return }
 
 		let target = drawable.texture
@@ -275,34 +305,58 @@ final class MetalPresenter: @unchecked Sendable {
 		return Planes(lumaRef: lumaRef, chromaRef: chromaRef, luma: luma, chroma: chroma)
 	}
 
-	private func reportFormatIfNeeded(_ format: CMVideoFormatDescription, hdr: Bool) {
-		guard let onFormat else { return }
-		if let reportedFormat, CMFormatDescriptionEqual(reportedFormat, otherFormatDescription: format) { return }
-		reportedFormat = format
+	private func reportFormatIfNeeded(_ frame: VideoDecoder.Frame, hdr: Bool) {
+		guard let onFormat, frame.formatDescription !== reportedFormat else { return }
+		reportedFormat = frame.formatDescription
+		// The packetizer's description only describes the bitstream. One made from the decoded image also
+		// carries its colour attachments (PQ transfer function for HDR), which the TV needs to pick its HDR mode.
+		var described: CMVideoFormatDescription?
+		CMVideoFormatDescriptionCreateForImageBuffer(
+			allocator: kCFAllocatorDefault, imageBuffer: frame.pixelBuffer, formatDescriptionOut: &described)
+		let format = described ?? frame.formatDescription
 		DispatchQueue.main.async { onFormat(format, hdr) }
 	}
 
 	/// Main thread only.
-	private static func configure(_ layer: CAMetalLayer, hdr: Bool) {
+	private static func configure(_ layer: CAMetalLayer, hdr: Bool, format: CMVideoFormatDescription?) {
 		if hdr {
-			layer.pixelFormat = .rgba16Float
+			// 10-bit is enough for PQ and halves drawable bandwidth compared with half-float.
+			layer.pixelFormat = .bgr10a2Unorm
 			layer.colorspace = CGColorSpace(name: CGColorSpace.itur_2100_PQ)
 #if os(iOS) || os(macOS)
 			layer.wantsExtendedDynamicRangeContent = true
+			// Without HDR10 metadata, highlights above the display's peak are clipped instead of tone mapped.
+			if CAEDRMetadata.isAvailable { layer.edrMetadata = edrMetadata(for: format) }
 #endif
 		} else {
 			layer.pixelFormat = .bgra8Unorm
 			layer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
 #if os(iOS) || os(macOS)
 			layer.wantsExtendedDynamicRangeContent = false
+			layer.edrMetadata = nil
 #endif
 		}
 	}
+
+#if os(iOS) || os(macOS)
+	/// HDR10 metadata from the stream's SEI messages, or typical values for a 1000-nit mastered game.
+	private static func edrMetadata(for format: CMVideoFormatDescription?) -> CAEDRMetadata {
+		func extensionData(_ key: CFString) -> Data? {
+			format.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: key) as? Data }
+		}
+		let display = extensionData(kCMFormatDescriptionExtension_MasteringDisplayColorVolume)
+		let content = extensionData(kCMFormatDescriptionExtension_ContentLightLevelInfo)
+		if display != nil || content != nil {
+			return CAEDRMetadata.hdr10(displayInfo: display, contentInfo: content, opticalOutputScale: 10000)
+		}
+		return CAEDRMetadata.hdr10(minLuminance: 0.005, maxLuminance: 1000, opticalOutputScale: 10000)
+	}
+#endif
 }
 
 // MARK: - Colour
 
-/// Must match `ColorParams` in Shaders.metal.
+/// Must match `ColorParams` in Shaders.metal (80 bytes).
 struct ColorParams {
 	var r0: SIMD4<Float>
 	var r1: SIMD4<Float>
@@ -311,6 +365,9 @@ struct ColorParams {
 	var cOffset: Float
 	var yScale: Float
 	var cScale: Float
+	/// Added to the texture coordinate when sampling chroma (left-sited 4:2:0)
+	var chromaOffset: SIMD2<Float>
+	var padding = SIMD2<Float>(0, 0)
 }
 
 private struct ColorInfo {
@@ -334,11 +391,32 @@ private struct ColorInfo {
 		} else { // BT.709, and the sensible default for HD streams
 			rows = (SIMD3(1, 0, 1.5748), SIMD3(1, -0.1873, -0.4681), SIMD3(1, 1.8556, 0))
 		}
-		// Video range: Y 16–235, C 16–240 (same ratios for 10-bit in a 16-bit container)
+
+		// Video range: Y 16–235 and C 16–240 (8-bit), Y 64–940 and C 64–960 (10-bit).
+		let yOffset, cOffset, yScale, cScale: Float
+		if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange {
+			// P010 keeps 10 bits in the top of 16, so r16Unorm reads a code value v as v·64/65535.
+			let unit: Float = 64.0 / 65535.0
+			yOffset = 64 * unit
+			cOffset = 512 * unit
+			yScale = 1 / (876 * unit)
+			cScale = 1 / (896 * unit)
+		} else {
+			yOffset = 16.0 / 255.0
+			cOffset = 128.0 / 255.0
+			yScale = 255.0 / 219.0
+			cScale = 255.0 / 224.0
+		}
+
+		// H.264/HEVC 4:2:0 chroma is left-sited unless the stream says centre: each chroma sample sits on the
+		// even luma column, half a luma pixel left of where a centred texture puts it.
+		let centred = attachment(kCVImageBufferChromaLocationTopFieldKey) == (kCVImageBufferChromaLocation_Center as String)
+		let width = Float(max(CVPixelBufferGetWidth(pixelBuffer), 1))
+
 		params = ColorParams(
 			r0: SIMD4(rows.0, 0), r1: SIMD4(rows.1, 0), r2: SIMD4(rows.2, 0),
-			yOffset: 16.0 / 255.0, cOffset: 128.0 / 255.0,
-			yScale: 255.0 / 219.0, cScale: 255.0 / 224.0)
+			yOffset: yOffset, cOffset: cOffset, yScale: yScale, cScale: cScale,
+			chromaOffset: SIMD2(centred ? 0 : 0.5 / width, 0))
 	}
 }
 

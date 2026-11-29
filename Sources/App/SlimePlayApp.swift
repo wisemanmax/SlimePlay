@@ -28,6 +28,8 @@ struct RootView: View {
 				StreamView(session: session, settings: settings) {
 					self.session = nil
 				}
+				// A retry replaces the session: start the stream screen fresh so it wires up the new one
+				.id(session.id)
 				.transition(.opacity)
 			} else {
 				NavigationStack {
@@ -43,14 +45,32 @@ struct RootView: View {
 	}
 
 	private func play(_ console: SavedConsole) {
+		play(console, attempt: 1)
+	}
+
+	private func play(_ console: SavedConsole, attempt: Int) {
 		do {
 			let newSession = try PSSession(
 				address: console.address, registration: console.registration, nickname: console.name,
-				settings: settings.stream, display: settings.displayOptions, motion: settings.motion)
+				settings: settings.streamSettings(for: console.registration), display: settings.displayOptions,
+				motion: settings.motion, attempt: attempt)
+			newSession.onRetry = { [weak newSession] in
+				retry(console, replacing: newSession, attempt: attempt + 1)
+			}
 			session = newSession
 			newSession.start()
 		} catch {
 			self.error = error.localizedDescription
+		}
+	}
+
+	/// The first connection failed early (often the console still waking up): wait a moment, then try a
+	/// fresh session, unless the user left in the meantime.
+	private func retry(_ console: SavedConsole, replacing old: PSSession?, attempt: Int) {
+		old?.stop()
+		DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+			guard let old, session === old else { return }
+			play(console, attempt: attempt)
 		}
 	}
 }

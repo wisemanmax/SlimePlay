@@ -1,13 +1,20 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 struct StreamView: View {
 	let session: PSSession
 	@Bindable var settings: AppSettings
 	let close: () -> Void
 
+	@Environment(\.scenePhase) private var scenePhase
 	@State private var showMenu = false
 	@State private var pin = ""
 	@State private var touch = TouchControls()
+	/// When the menu last opened or closed. A Siri Remote press handled by SwiftUI also reaches the
+	/// controller handler; this keeps it from reopening the menu it just closed.
+	@State private var lastMenuChange = Date.distantPast
 
 	var body: some View {
 		ZStack {
@@ -46,35 +53,57 @@ struct StreamView: View {
 		.persistentSystemOverlays(.hidden)
 		.defersSystemGestures(on: .all)
 #endif
-#if os(macOS) || os(tvOS)
+#if os(tvOS)
+		// With the menu open, the remote's Back press reaches both this and the controller handler,
+		// so this one only closes and the controller handler only opens.
+		.onExitCommand { if showMenu { closeMenu() } }
+#elseif os(macOS)
 		.onExitCommand { showMenu ? closeMenu() : openMenu() }
+		// Losing focus: release everything at the console, but keep drawing (the window may still be visible)
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+			session.setInputActive(false)
+		}
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+			session.setInputActive(true)
+		}
 #endif
 		.onAppear {
 			PlatformSupport.keepAwake(true)
 			session.input.onEscape = { showMenu ? closeMenu() : openMenu() }
-			let fps = settings.stream.fps
+			session.input.onRemoteMenu = {
+				guard !showMenu, Date().timeIntervalSince(lastMenuChange) > 0.4 else { return }
+				openMenu()
+			}
+			// A 30 fps stream still asks the TV for 60 Hz: a 30 Hz mode makes everything else stutter.
+			let fps = max(settings.stream.fps, 60)
 			session.presenter.onFormat = { format, _ in PlatformSupport.matchDisplay(format: format, fps: fps) }
-			if settings.touchControls && !touch.hasPhysicalController { touch.show() }
+			touch.start(enabled: settings.touchControls)
+			updateKeyboardCapture()
 		}
 		.onDisappear {
 			PlatformSupport.keepAwake(false)
 			PlatformSupport.matchDisplay(format: nil, fps: 60)
-			touch.hide()
+			PlatformSupport.captureKeyboard(false)
+			touch.stop()
 		}
+		.onChange(of: scenePhase) { _, phase in handle(phase) }
+		.onChange(of: showMenu) { updateKeyboardCapture() }
+		.onChange(of: session.state) { updateKeyboardCapture() }
 	}
 
 	@ViewBuilder
 	private var stateOverlay: some View {
 		switch session.state {
-		case .connecting:
+		case .connecting, .reconnecting:
 			VStack(spacing: 12) {
 				ProgressView()
-				Text("Connecting to \(session.title)…").foregroundStyle(.secondary)
+				Text(session.state == .reconnecting ? "Reconnecting to \(session.title)…" : "Connecting to \(session.title)…")
+					.foregroundStyle(.secondary)
 				Button("Cancel", action: leaveNow)
 			}
 		case .loginPIN(let incorrect):
 			VStack(spacing: 12) {
-				Text(incorrect ? "Wrong passcode, try again" : "Enter the PS5 login passcode")
+				Text(incorrect ? "Wrong passcode, try again" : "Enter the console's login passcode")
 					.font(.headline)
 				SecureField("Passcode", text: $pin)
 					.frame(maxWidth: 240)
@@ -102,14 +131,39 @@ struct StreamView: View {
 		}
 	}
 
+	private func handle(_ phase: ScenePhase) {
+#if !os(macOS)
+		switch phase {
+		case .active:
+			session.setAppActive(true)
+		case .inactive:
+			// Control Center, the app switcher, an incoming call banner: neutral pad, stop drawing
+			session.setAppActive(false)
+		case .background:
+			// iOS and tvOS suspend the app, which would drop the session silently; end it cleanly instead.
+			leaveNow()
+		@unknown default:
+			break
+		}
+#endif
+	}
+
+	/// Mac: swallow key presses while playing so AppKit doesn't beep at each one (GameController still sees
+	/// them). Off while the menu or the passcode field is up, so those still get the keyboard.
+	private func updateKeyboardCapture() {
+		PlatformSupport.captureKeyboard(session.state == .streaming && !showMenu, onEscape: { openMenu() })
+	}
+
 	private func openMenu() {
 		guard session.state == .streaming else { return }
 		session.input.setPaused(true)
 		showMenu = true
+		lastMenuChange = Date()
 	}
 
 	private func closeMenu() {
 		showMenu = false
+		lastMenuChange = Date()
 		session.input.setPaused(false)
 	}
 
@@ -144,7 +198,7 @@ private struct StreamMenu: View {
 			}
 			Toggle("Latency stats", isOn: $settings.showHUD)
 				.frame(maxWidth: 280)
-			Button("Put PS5 in rest mode") { leave(true) }
+			Button("Put console in rest mode") { leave(true) }
 			Button("Disconnect", role: .destructive) { leave(false) }
 		}
 		.padding(28)
@@ -159,7 +213,7 @@ struct LatencyHUD: View {
 	var body: some View {
 		VStack(alignment: .leading, spacing: 2) {
 			Text(videoLine)
-			Text(String(format: "Network RTT %.1f ms · %.1f Mbps · loss %.1f%%", stats.rttMs, stats.bitrateMbps, stats.packetLossPercent))
+			Text(networkLine)
 			Text("Decode \(stats.decodeMs.label) · GPU \(stats.gpuMs.label) · to glass \(stats.displayMs.label) ms")
 			Text("Client total \(stats.clientPipelineMs.label) ms · input \(stats.inputMs.label) ms")
 			Text("Frames in \(stats.receivedFPS) · shown \(stats.presentedFPS) · skipped \(stats.replacedFrames) · lost \(stats.framesLost)")
@@ -177,5 +231,14 @@ struct LatencyHUD: View {
 		var line = "\(stats.streamWidth)×\(stats.streamHeight) → \(stats.outputWidth)×\(stats.outputHeight) \(stats.upscaler)"
 		if stats.hdr { line += " · HDR" }
 		return line
+	}
+
+	private var networkLine: String {
+		var parts: [String] = []
+		// Measured once while connecting; libchiaki reports exactly 1 ms when it couldn't measure it
+		if stats.rttMs > 0, stats.rttMs != 1.0 { parts.append(String(format: "Handshake RTT %.1f ms", stats.rttMs)) }
+		parts.append(String(format: "%.1f Mbps", stats.bitrateMbps))
+		parts.append(String(format: "loss %.1f%%", stats.packetLossPercent))
+		return parts.joined(separator: " · ")
 	}
 }

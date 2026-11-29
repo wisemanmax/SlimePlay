@@ -57,7 +57,8 @@ struct GamepadState: Equatable {
 	}
 }
 
-/// One motion sample from the controller. Gyro in rad/s, acceleration in g (gravity included).
+/// One motion sample from the controller in the SDL/DualSense frame (X right, Y up out of the face, Z toward
+/// the player). Gyro in rad/s, acceleration in g with gravity included (reads (0, 1, 0) lying flat).
 struct MotionSample {
 	var gyro: SIMD3<Float>
 	var acceleration: SIMD3<Float>

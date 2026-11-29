@@ -73,7 +73,19 @@ final class AppSettings {
 	}
 
 	var displayOptions: MetalPresenter.Options {
-		MetalPresenter.Options(upscaling: upscaling, allowHDR: allowHDR, vsyncOff: vsyncOff)
+		MetalPresenter.Options(upscaling: upscaling, allowHDR: allowHDR, vsyncOff: vsyncOff, streamFPS: stream.fps)
+	}
+
+	/// What to ask a console for. HDR only when it's wanted, HDR output is on and this screen can show it
+	/// (otherwise a PQ stream would be drawn into an SDR layer and look washed out). PS4 only does H.264 SDR.
+	func streamSettings(for registration: RegisteredConsole) -> PSStreamSettings {
+		var settings = stream
+		settings.hdr = settings.hdr && allowHDR && PlatformSupport.displaySupportsHDR
+		if !registration.isPS5 {
+			settings.codec = .h264
+			settings.hdr = false
+		}
+		return settings
 	}
 
 	private func store<T: Encodable>(_ value: T, _ key: String) {
