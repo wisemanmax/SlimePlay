@@ -3,6 +3,8 @@ import Foundation
 /// Connection lifecycle shared by every backend (PlayStation now; PC/Moonlight and Xbox later).
 enum StreamState: Equatable {
 	case connecting
+	/// The first connection failed early (often right after waking the console); trying again.
+	case reconnecting
 	case streaming
 	/// The console has a login passcode set.
 	case loginPIN(incorrect: Bool)
@@ -26,6 +28,7 @@ protocol StreamBackend: AnyObject {
 /// Numbers shown in the on-screen latency HUD, refreshed once a second.
 struct StreamStats: Equatable {
 	// Network (from the protocol core)
+	/// Measured once while connecting, not live. libchiaki reports exactly 1 ms when the measurement failed.
 	var rttMs = 0.0
 	var bitrateMbps = 0.0
 	var packetLossPercent = 0.0

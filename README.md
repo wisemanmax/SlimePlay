@@ -1,7 +1,7 @@
 # SlimePlay
 
 A personal, free, low-latency game streaming app for iPhone, iPad, Apple TV and Mac.
-**Phase 1: PS5 Remote Play.** PC/Steam (Moonlight) and Xbox come next on the same pipeline.
+**Phase 1: PS5 and PS4 Remote Play.** PC/Steam (Moonlight) and Xbox come next on the same pipeline.
 
 Not affiliated with or endorsed by Sony Interactive Entertainment. Built on
 [chiaki-ng](https://github.com/streetpea/chiaki-ng)'s libchiaki.
@@ -10,17 +10,19 @@ Not affiliated with or endorsed by Sony Interactive Entertainment. Built on
 
 | Stage | What SlimePlay does |
 |---|---|
-| Network → decoder | Each complete frame goes straight from libchiaki's network thread into VideoToolbox (real-time mode, async decode, no reorder buffer). |
-| Decoder → screen | Decoded frames are rendered the moment they arrive. If a newer frame lands while an older one waits for the display, the older one is skipped. No frame is ever held in reserve. |
+| Network → decoder | Each complete frame goes straight from libchiaki's network thread (high-priority QoS) into VideoToolbox (real-time mode, async decode, no reorder buffer). Lost frames and decoder resets ask the console for a keyframe straight away. |
+| Decoder → screen | Decoded frames are rendered the moment they arrive. The renderer waits for a drawable first, then draws the newest frame, so one that decoded during the wait wins. No frame is ever held in reserve, and at most one present queues behind the one on screen. ProMotion iPhones, iPads and Macs run at 120 Hz while streaming. |
 | 4K | The PS5 sends at most 1080p60. MetalFX spatial upscaling renders it at the screen's native resolution (3840×2160 on an Apple TV 4K). Falls back to bilinear where MetalFX isn't available. |
-| HDR | HEVC HDR10 streams are shown in HDR (EDR on iPad/Mac; Apple TV switches the TV's mode when "Match Content" is on). |
+| HDR | HEVC HDR10 is requested only when the screen can show it. It's drawn as 10-bit PQ with the stream's HDR10 metadata (EDR on iPhone/iPad/Mac; Apple TV switches the TV's mode when "Match Content" is on). |
 | Input | Every button/stick/trigger has its own handler on a dedicated high-priority queue (never the main thread) and is sent the instant it changes. Very short taps are held for 50 ms on release so the console doesn't miss them; presses are never delayed. |
 | Mac | Optional "V-Sync off" for the lowest latency (may tear). The app is in the Games category, so macOS Game Mode kicks in when full screen. |
-| Audio | ~30 ms jitter buffer; if it grows past 80 ms the oldest audio is trimmed so sound never drifts behind the picture. |
-| Measuring | A live HUD shows network RTT, decode, GPU, time-to-glass, total client pipeline and input delay, averaged per second (max in brackets). |
+| Audio | ~30 ms jitter buffer, trimmed 1 ms at a time when it runs long (at once past 80 ms) so sound never drifts behind the picture. Recovers by itself after calls, Siri, AirPods and HDMI mode switches. |
+| Measuring | A live HUD shows decode, GPU, time-to-glass, total client pipeline and input delay, averaged per second (max in brackets), plus bitrate, loss and the RTT measured while connecting. |
 
-DualSense: adaptive triggers (mapped to Apple's trigger modes), rumble (Core Haptics on both grips), lightbar colour,
-player LEDs, touchpad, and experimental motion. True voice-coil "HD haptics" aren't exposed by Apple's APIs.
+DualSense: adaptive triggers (mapped to Apple's trigger modes, including per-position effects), vibration on both grips
+(PS5 games send it as a haptics stream, which SlimePlay turns into Core Haptics rumble), the console's vibration and
+trigger intensity settings, lightbar colour, player LEDs, touchpad, and motion with recentring. True voice-coil
+"HD haptics" aren't exposed by Apple's APIs. Other controllers connect in DualShock mode and get rumble.
 
 ## Requirements
 
@@ -29,6 +31,7 @@ player LEDs, touchpad, and experimental motion. True voice-coil "HD haptics" are
 - Apple Developer Program membership ($99/yr) for TestFlight
 - PS5 with **Settings › System › Remote Play › Enable Remote Play** on. For waking from rest mode, also
   **Settings › System › Power Saving › Features Available in Rest Mode › Stay Connected to the Internet**.
+- Or a PS4 on system software 7.0 or later with Remote Play enabled (H.264 only, no HDR).
 
 ## Build
 
@@ -44,15 +47,17 @@ To build fewer slices: `SLIMEPLAY_PLATFORMS="iphoneos macosx" ./scripts/build-de
 
 This code was written outside Xcode, so expect a few small compile fixes on the first build.
 
-## Pair your PS5 (once)
+## Pair your console (once)
 
-1. Find the PS5's IP: **Settings › Network › Connection Status**. Give it a fixed IP in your router.
-2. Get your **PSN account ID** (base64, e.g. `AbCdEfGhIjk=`). This is not your Online ID. chiaki-ng on a
-   computer shows it after you sign in to PSN in its registration screen.
-3. On the PS5: **Settings › System › Remote Play › Link Device** shows an 8-digit PIN.
-4. In SlimePlay: **+** → IP → Find console → account ID → PIN → Pair.
+1. In SlimePlay: **+** → **Scan network** and pick your console, or type its IP (**Settings › Network ›
+   Connection Status** on the console). Give it a fixed IP in your router.
+2. **PSN account ID** (base64, e.g. `AbCdEfGhIjk=`; not your Online ID): on iPhone, iPad or Mac tap
+   **Sign in to PlayStation Network** and it's filled in for you. Only the ID is kept.
+3. On the console, show the 8-digit PIN: **Settings › System › Remote Play › Link Device** (PS5) or
+   **Settings › Remote Play Connection Settings › Add Device** (PS4). Enter it and tap **Pair**.
 
-The pairing is stored in iCloud Keychain, so it appears on your other Apple devices automatically.
+The pairing is stored in iCloud Keychain, so it appears on your other Apple devices automatically. That's the
+easiest way onto an Apple TV, which can't show Sony's sign-in page.
 
 ## Playing away from home
 
@@ -60,12 +65,12 @@ Internet holepunching isn't included (it needs several extra native libraries). 
 **Tailscale subnet router** on an always-on machine at home (advertise your LAN, e.g. `192.168.1.0/24`) and
 connect to the PS5's normal LAN IP. Check it's a *direct* connection (`tailscale status`), not a relay.
 
-## Auto-discovery (optional)
+## Finding consoles
 
-Finding consoles by broadcast on iPhone/iPad needs Apple's multicast entitlement. Request it at
-<https://developer.apple.com/contact/request/networking-multicast>, then uncomment
-`com.apple.developer.networking.multicast` in `project.yml` and re-run `xcodegen generate`.
-Everything works without it by entering the IP.
+**Scan network** sends a discovery packet to every address in the device's private /24 network(s), so it needs no
+special entitlement. Broadcast discovery on iPhone/iPad would need Apple's multicast entitlement
+(<https://developer.apple.com/contact/request/networking-multicast>, then uncomment
+`com.apple.developer.networking.multicast` in `project.yml`), but SlimePlay doesn't depend on it.
 
 ## TestFlight (internal testing, no App Review)
 

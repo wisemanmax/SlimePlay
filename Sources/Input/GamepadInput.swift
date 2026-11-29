@@ -20,9 +20,12 @@ final class GamepadInput {
 	var onMotion: ((MotionSample) -> Void)?
 	/// Called on the main queue when the active controller changes.
 	var onControllerChange: ((GCController?) -> Void)?
-	/// Called on the main queue for the "open the stream menu" chord (L1 + R1 + Options + Create)
-	/// or the Siri Remote's Menu/Back button. Needed on Apple TV, where the controller is fully captured.
+	/// Called on the main queue for the "toggle the stream menu" chord (L1 + R1 + Options + Create).
+	/// Needed on Apple TV, where the controller is fully captured.
 	var onEscape: (() -> Void)?
+	/// Called on the main queue when the Siri Remote's Menu/Back button is pressed. Only meant to open the menu:
+	/// while it's open, the same press also reaches SwiftUI's exit command.
+	var onRemoteMenu: (() -> Void)?
 	static let escapeChord: GamepadButtons = [.leftShoulder, .rightShoulder, .menu, .view]
 
 	let queue = DispatchQueue(label: "SlimePlay.input", qos: .userInteractive)
@@ -39,7 +42,11 @@ final class GamepadInput {
 	private var tapped: GamepadButtons = []
 	private var virtualState = GamepadState()
 	private var escapeArmed = true
+	/// After the chord fires, its buttons stay hidden from the console until all four are released.
+	private var suppressChord = false
 	private var paused = false
+	/// App inactive or in the background: the console gets a neutral pad.
+	private var inactive = false
 	private var remotes: [GCController] = []
 	private static let log = Logger(subsystem: "SlimePlay", category: "input")
 
@@ -56,6 +63,10 @@ final class GamepadInput {
 				self?.queue.async { self?.attachBest(preferring: nil) }
 			},
 			center.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: nil) { [weak self] _ in
+				self?.queue.async { self?.attachBest(preferring: nil) }
+			},
+			// A Siri Remote that slept and reconnected needs its Menu handler again
+			center.addObserver(forName: .GCControllerDidConnect, object: nil, queue: nil) { [weak self] _ in
 				self?.queue.async { self?.attachBest(preferring: nil) }
 			},
 			center.addObserver(forName: .GCKeyboardDidConnect, object: nil, queue: nil) { [weak self] note in
@@ -80,6 +91,19 @@ final class GamepadInput {
 			onChange = nil
 			onMotion = nil
 			onEscape = nil
+			onRemoteMenu = nil
+		}
+	}
+
+	/// App went inactive (Control Center, app switcher, background, Mac window lost focus) or came back.
+	/// While inactive the console sees a neutral pad, so nothing stays held. Events missed meanwhile are
+	/// recovered by re-reading the controller on return. Any thread.
+	func setInactive(_ value: Bool) {
+		queue.async { [self] in
+			inactive = value
+			pressedKeys = []
+			if !value, let pad = controller?.extendedGamepad { readPadState(pad) }
+			publish(eventTime: 0)
 		}
 	}
 
@@ -127,15 +151,19 @@ final class GamepadInput {
 		if state.buttons.isSuperset(of: Self.escapeChord) {
 			if escapeArmed {
 				escapeArmed = false
+				suppressChord = true
 				DispatchQueue.main.async { [weak self] in self?.onEscape?() }
 			}
-			// Don't leak the chord to the console
-			state.buttons.subtract(Self.escapeChord)
 		} else if state.buttons.isDisjoint(with: Self.escapeChord) {
 			escapeArmed = true
+			suppressChord = false
 		}
-		// Menu open: the console sees a neutral pad (the chord above still works to close it)
-		onChange?(paused ? GamepadState() : state, paused ? 0 : eventTime)
+		// Don't leak the chord to the console, including while its buttons are released one by one
+		// (a stray Create would open the PS5's Create menu).
+		if suppressChord { state.buttons.subtract(Self.escapeChord) }
+		// Menu open or app inactive: the console sees a neutral pad (the chord still works to close the menu)
+		let neutral = paused || inactive
+		onChange?(neutral ? GamepadState() : state, neutral ? 0 : eventTime)
 	}
 
 	/// A button released before `minimumHold` stays pressed until the hold time is reached.
@@ -192,7 +220,7 @@ final class GamepadInput {
 			remote.handlerQueue = queue
 			remote.microGamepad?.buttonMenu.pressedChangedHandler = { [weak self] _, _, pressed in
 				guard pressed else { return }
-				DispatchQueue.main.async { self?.onEscape?() }
+				DispatchQueue.main.async { self?.onRemoteMenu?() }
 			}
 		}
 	}
@@ -210,9 +238,8 @@ final class GamepadInput {
 		newController.handlerQueue = queue
 		Self.log.notice("controller: \(newController.vendorName ?? "?", privacy: .public) (\(newController.productCategory, privacy: .public))")
 
-		// Let the PS / Create buttons reach the console instead of the system
-		let profileButtons = newController.physicalInputProfile.buttons
-		for element in [pad.buttonHome, pad.buttonOptions, profileButtons[GCInputButtonHome], profileButtons[GCInputButtonShare]] {
+		// Let the PS / Create buttons reach the console instead of the system (restored in detachHandlers)
+		for element in systemGestureButtons(newController, pad) {
 			element?.preferredSystemGestureState = .disabled
 		}
 		installHandlers(pad)
@@ -236,15 +263,33 @@ final class GamepadInput {
 		return list
 	}
 
+	private func systemGestureButtons(_ controller: GCController, _ pad: GCExtendedGamepad) -> [GCControllerButtonInput?] {
+		let profileButtons = controller.physicalInputProfile.buttons
+		return [pad.buttonHome, pad.buttonOptions, profileButtons[GCInputButtonHome], profileButtons[GCInputButtonShare]]
+	}
+
 	private func touchpads(_ pad: GCExtendedGamepad) -> [GCControllerDirectionPad] {
 		if let dualSense = pad as? GCDualSenseGamepad { return [dualSense.touchpadPrimary, dualSense.touchpadSecondary] }
 		if let dualShock = pad as? GCDualShockGamepad { return [dualShock.touchpadPrimary, dualShock.touchpadSecondary] }
 		return []
 	}
 
+	/// Reads the pad's current values (on attach, and after the app was inactive and may have missed events).
+	private func readPadState(_ pad: GCExtendedGamepad) {
+		padButtons = []
+		for (input, button) in bindings(pad) where input?.isPressed == true {
+			padButtons.insert(button)
+		}
+		padState.leftTrigger = pad.leftTrigger.value
+		padState.rightTrigger = pad.rightTrigger.value
+		padState.leftStick = SIMD2(pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value)
+		padState.rightStick = SIMD2(pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value)
+		padState.touches = [:]
+	}
+
 	private func installHandlers(_ pad: GCExtendedGamepad) {
+		readPadState(pad)
 		for (input, button) in bindings(pad) {
-			if input?.isPressed == true { padButtons.insert(button) }
 			input?.pressedChangedHandler = { [weak self] element, _, pressed in
 				guard let self else { return }
 				if pressed { padButtons.insert(button) } else { padButtons.remove(button) }
@@ -252,8 +297,6 @@ final class GamepadInput {
 			}
 		}
 
-		padState.leftTrigger = pad.leftTrigger.value
-		padState.rightTrigger = pad.rightTrigger.value
 		pad.leftTrigger.valueChangedHandler = { [weak self] element, value, _ in
 			guard let self else { return }
 			padState.leftTrigger = value
@@ -265,8 +308,6 @@ final class GamepadInput {
 			publish(eventTime: eventTime(element))
 		}
 
-		padState.leftStick = SIMD2(pad.leftThumbstick.xAxis.value, pad.leftThumbstick.yAxis.value)
-		padState.rightStick = SIMD2(pad.rightThumbstick.xAxis.value, pad.rightThumbstick.yAxis.value)
 		pad.leftThumbstick.valueChangedHandler = { [weak self] element, x, y in
 			guard let self else { return }
 			padState.leftStick = SIMD2(x, y)
@@ -303,11 +344,20 @@ final class GamepadInput {
 				                 y: motion.gravity.y + motion.userAcceleration.y,
 				                 z: motion.gravity.z + motion.userAcceleration.z)
 				: motion.acceleration
-			onMotion?(MotionSample(
-				gyro: SIMD3(Float(rate.x), Float(rate.y), Float(rate.z)),
-				acceleration: SIMD3(Float(a.x), Float(a.y), Float(a.z)),
-				timestamp: CACurrentMediaTime()))
+			onMotion?(Self.motionSample(rate: rate, acceleration: a, timestamp: CACurrentMediaTime()))
 		}
+	}
+
+	/// GameController → SDL/DualSense convention (what libchiaki and Moonlight expect).
+	/// GameController: X right, Y toward the far edge, Z out of the face; at rest gravity reads (0, 0, -1).
+	/// SDL: X right, Y up out of the face, Z toward the player; at rest the accelerometer reads (0, +1, 0).
+	/// Values are clamped to what the DualSense report can carry, since libchiaki packs them without clamping.
+	static func motionSample(rate: GCRotationRate, acceleration a: GCAcceleration, timestamp: TimeInterval) -> MotionSample {
+		func clamp(_ v: Double, _ limit: Double) -> Float { Float(min(max(v, -limit), limit)) }
+		return MotionSample(
+			gyro: SIMD3(clamp(rate.x, 30), clamp(rate.z, 30), clamp(-rate.y, 30)),
+			acceleration: SIMD3(clamp(-a.x, 5), clamp(-a.z, 5), clamp(a.y, 5)),
+			timestamp: timestamp)
 	}
 
 	private func detachHandlers() {
@@ -319,6 +369,10 @@ final class GamepadInput {
 			pad.leftThumbstick.valueChangedHandler = nil
 			pad.rightThumbstick.valueChangedHandler = nil
 			for touchpad in touchpads(pad) { touchpad.valueChangedHandler = nil }
+			// Give the PS / Create buttons back to the system (Home screen, screenshots) after streaming
+			for element in systemGestureButtons(controller, pad) {
+				element?.preferredSystemGestureState = .enabled
+			}
 		}
 		if let motion = controller.motion {
 			motion.valueChangedHandler = nil

@@ -1,3 +1,4 @@
+import Foundation
 import Metal
 
 #if canImport(MetalFX) && !SLIMEPLAY_NO_METALFX
@@ -5,9 +6,10 @@ import MetalFX
 #endif
 
 /// Wraps Apple's MetalFX spatial upscaler (the "super resolution" that turns a 1080p PS5 stream into 4K).
-/// MetalFX ships on iOS 16+, macOS 13+, and on tvOS from 27.2. If your SDK refuses to build this file
-/// for tvOS, add SLIMEPLAY_NO_METALFX to "Active Compilation Conditions" for that target; the presenter
-/// then falls back to GPU bilinear scaling.
+/// MetalFX ships on iOS 16+ and macOS 13+. The tvOS 26 SDK already includes it, while Apple's documentation
+/// lists tvOS 27.2, so on tvOS the framework is weak-linked (project.yml) and the class is looked up at runtime;
+/// where it's missing or the GPU isn't supported, the presenter falls back to GPU bilinear scaling.
+/// To leave MetalFX out entirely, add SLIMEPLAY_NO_METALFX to "Active Compilation Conditions".
 final class SpatialUpscaler {
 	let inputSize: MTLSize
 	let outputSize: MTLSize
@@ -16,9 +18,12 @@ final class SpatialUpscaler {
 	private let output: MTLTexture
 	private let scaler: AnyObject
 
+	/// false when the OS doesn't have MetalFX (weak-linked on tvOS), so its classes must not be touched.
+	private static let frameworkPresent = NSClassFromString("MTLFXSpatialScalerDescriptor") != nil
+
 	static func isSupported(on device: MTLDevice) -> Bool {
 #if canImport(MetalFX) && !SLIMEPLAY_NO_METALFX
-		if #available(iOS 16.0, macOS 13.0, tvOS 27.2, *) {
+		if #available(iOS 16.0, macOS 13.0, tvOS 26.0, *), frameworkPresent {
 			return MTLFXSpatialScalerDescriptor.supportsDevice(device)
 		}
 #endif
@@ -27,7 +32,7 @@ final class SpatialUpscaler {
 
 	init?(device: MTLDevice, input: MTLSize, output outputSize: MTLSize, format: MTLPixelFormat) {
 #if canImport(MetalFX) && !SLIMEPLAY_NO_METALFX
-		guard #available(iOS 16.0, macOS 13.0, tvOS 27.2, *) else { return nil }
+		guard #available(iOS 16.0, macOS 13.0, tvOS 26.0, *), Self.frameworkPresent else { return nil }
 		let descriptor = MTLFXSpatialScalerDescriptor()
 		descriptor.inputWidth = input.width
 		descriptor.inputHeight = input.height
@@ -58,7 +63,7 @@ final class SpatialUpscaler {
 	/// Encodes the upscale and returns the output texture (valid until the next encode).
 	func encode(into commandBuffer: MTLCommandBuffer, color: MTLTexture) -> MTLTexture {
 #if canImport(MetalFX) && !SLIMEPLAY_NO_METALFX
-		if #available(iOS 16.0, macOS 13.0, tvOS 27.2, *), let scaler = scaler as? MTLFXSpatialScaler {
+		if #available(iOS 16.0, macOS 13.0, tvOS 26.0, *), let scaler = scaler as? MTLFXSpatialScaler {
 			scaler.colorTexture = color
 			scaler.outputTexture = output
 			scaler.encode(commandBuffer: commandBuffer)

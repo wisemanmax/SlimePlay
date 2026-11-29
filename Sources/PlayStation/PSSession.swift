@@ -4,9 +4,10 @@ import GameController
 import Observation
 import QuartzCore
 
-/// One PS5 Remote Play session (one ChiakiSession), wired into the shared low-latency pipeline:
+/// One PS5/PS4 Remote Play session (one ChiakiSession), wired into the shared low-latency pipeline:
 ///   libchiaki video thread → VideoDecoder (VideoToolbox) → MetalPresenter (MetalFX) → screen
 ///   libchiaki audio thread → Opus → AudioPlayer
+///   libchiaki haptics stream → ControllerFeedback (rumble)
 ///   GamepadInput (own queue) → ChiakiControllerState → libchiaki
 ///   libchiaki events → ControllerFeedback (rumble, adaptive triggers, lightbar)
 /// libchiaki callbacks arrive on its own threads; observable UI state is only changed on the main thread.
@@ -16,6 +17,14 @@ final class PSSession: StreamBackend, Identifiable {
 	private(set) var state: StreamState = .connecting
 	private(set) var stats: StreamStats?
 	let title: String
+	/// 1 for the first try; retries after an early failure count up from there.
+	let attempt: Int
+
+	/// Called on the main thread when the connection failed before streaming started, soon after starting
+	/// (typically right after waking the console). The owner should stop this session and start a new one.
+	@ObservationIgnored var onRetry: (() -> Void)?
+	static let maxAttempts = 3
+	static let retryWindow: CFTimeInterval = 20
 
 	@ObservationIgnored let presenter: MetalPresenter
 	@ObservationIgnored let input = GamepadInput()
@@ -28,17 +37,25 @@ final class PSSession: StreamBackend, Identifiable {
 	/// self as passed to C callbacks; held until the session thread has joined.
 	@ObservationIgnored private var retainedSelf: Unmanaged<PSSession>?
 	@ObservationIgnored private var stopped = false
+	@ObservationIgnored private var connected = false
+	@ObservationIgnored private var startedAt: CFTimeInterval = 0
 	@ObservationIgnored private var statsTask: Task<Void, Never>?
+	@ObservationIgnored private var idrWatchdog: Timer?
+	@ObservationIgnored private let touchpadSize: SIMD2<Float>
 
 	// Input-queue state
 	@ObservationIgnored private var controllerState = ChiakiControllerState()
 	@ObservationIgnored private var touchIDs: [Int: Int8] = [:]
 	@ObservationIgnored private var orientation = ChiakiOrientationTracker()
 	@ObservationIgnored private var accelZero = ChiakiAccelNewZero()
+	@ObservationIgnored private var lastAccel = SIMD3<Float>(0, 1, 0)
 
 	init(address: String, registration: RegisteredConsole, nickname: String,
-	     settings: PSStreamSettings, display: MetalPresenter.Options, motion: Bool) throws {
+	     settings: PSStreamSettings, display: MetalPresenter.Options, motion: Bool, attempt: Int = 1) throws {
 		title = nickname.isEmpty ? registration.nickname : nickname
+		self.attempt = attempt
+		// PS5 touchpad coordinates are 1920×1080, PS4's 1920×942 (maximum values one less)
+		touchpadSize = registration.isPS5 ? SIMD2(1919, 1079) : SIMD2(1919, 941)
 		let meter = LatencyMeter()
 		self.meter = meter
 		guard let presenter = MetalPresenter(meter: meter) else { throw SessionError.noMetal }
@@ -51,8 +68,9 @@ final class PSSession: StreamBackend, Identifiable {
 		info.video_profile = settings.videoProfile
 		info.video_profile_auto_downgrade = true
 		info.enable_keyboard = false
-		// Tells the PS5 a DualSense is attached, so it sends adaptive-trigger and rumble events.
-		info.enable_dualsense = true
+		// In DualSense mode the PS5 sends adaptive-trigger events and moves vibration into a haptics stream.
+		// Other pads (Xbox, MFi, on-screen) get DualShock mode, where vibration arrives as rumble events.
+		info.enable_dualsense = registration.isPS5 && Self.dualSenseConnected
 		info.enable_idr_on_fec_failure = true
 		info.packet_loss_max = 0.05
 		withUnsafeMutableBytes(of: &info.regist_key) { $0.copyBytes(from: registration.registKey.prefix($0.count)) }
@@ -77,11 +95,16 @@ final class PSSession: StreamBackend, Identifiable {
 		input.motionEnabled = motion
 		chiaki_controller_state_set_idle(&controllerState)
 		chiaki_orientation_tracker_init(&orientation)
+		chiaki_accel_new_zero_set_inactive(&accelZero, false)
 	}
 
 	enum SessionError: LocalizedError {
 		case noMetal
 		var errorDescription: String? { "This device doesn't support Metal." }
+	}
+
+	private static var dualSenseConnected: Bool {
+		GCController.controllers().contains { $0.extendedGamepad is GCDualSenseGamepad }
 	}
 
 	// MARK: - Lifecycle
@@ -91,6 +114,8 @@ final class PSSession: StreamBackend, Identifiable {
 		let user = Unmanaged.passRetained(self)
 		retainedSelf = user
 		let ctx = user.toOpaque()
+		startedAt = CACurrentMediaTime()
+		AudioPlayer.prepareSession()
 
 		chiaki_session_set_event_cb(session, { event, user in
 			guard let event, let user else { return }
@@ -120,6 +145,25 @@ final class PSSession: StreamBackend, Identifiable {
 		chiaki_opus_decoder_get_sink(opus, &sink)
 		chiaki_session_set_audio_sink(session, &sink)
 
+		// DualSense haptics: interleaved stereo int16 at 3 kHz, one 10 ms packet (30 frames) per call, on the
+		// network thread. Only the per-side amplitude is used (see ControllerFeedback).
+		var haptics = ChiakiAudioSink()
+		haptics.user = ctx
+		haptics.frame_cb = { buf, size, user in
+			guard let buf, let user else { return }
+			let frames = size / 4
+			guard frames > 0 else { return }
+			let raw = UnsafeRawPointer(buf)
+			var left = 0, right = 0
+			for f in 0..<frames {
+				left += abs(Int(raw.loadUnaligned(fromByteOffset: f * 4, as: Int16.self)))
+				right += abs(Int(raw.loadUnaligned(fromByteOffset: f * 4 + 2, as: Int16.self)))
+			}
+			Unmanaged<PSSession>.fromOpaque(user).takeUnretainedValue()
+				.pushHaptics(left: Float(left) / Float(frames * 32768), right: Float(right) / Float(frames * 32768))
+		}
+		chiaki_session_set_haptics_sink(session, &haptics)
+
 		input.onChange = { [weak self] state, eventTime in self?.send(state, eventTime: eventTime) }
 		input.onMotion = { [weak self] sample in self?.sendMotion(sample) }
 		input.onControllerChange = { [feedback] controller in feedback.attach(controller) }
@@ -143,6 +187,21 @@ final class PSSession: StreamBackend, Identifiable {
 		input.tap(.home)
 	}
 
+	/// App lifecycle, main thread. Inactive: the console sees a neutral pad and nothing is drawn.
+	/// Active again: the decoder is rebuilt if needed and a keyframe requested, since frames were skipped.
+	func setAppActive(_ active: Bool) {
+		guard !stopped else { return }
+		input.setInactive(!active)
+		presenter.setActive(active)
+		if active, state == .streaming { decoder.reset() }
+	}
+
+	/// Mac window focus: while another app has the keyboard, the console sees a neutral pad. Main thread.
+	func setInputActive(_ active: Bool) {
+		guard !stopped else { return }
+		input.setInactive(!active)
+	}
+
 	/// Puts the PS5 in rest mode, then ends the session. The ctrl thread sends the command from a queue,
 	/// so give it a moment before disconnecting.
 	func sleepAndStop(completion: @escaping () -> Void) {
@@ -158,14 +217,17 @@ final class PSSession: StreamBackend, Identifiable {
 		}
 	}
 
-	/// Ends the session and frees everything. Safe to call more than once.
+	/// Ends the session and frees everything. Safe to call more than once. Main thread.
 	func stop() {
 		guard !stopped else { return }
 		stopped = true
+		onRetry = nil
 		input.stop()
 		feedback.stop()
 		statsTask?.cancel()
 		statsTask = nil
+		idrWatchdog?.invalidate()
+		idrWatchdog = nil
 		let started = retainedSelf
 		retainedSelf = nil
 		let session = session
@@ -175,9 +237,11 @@ final class PSSession: StreamBackend, Identifiable {
 				chiaki_session_stop(session)
 				chiaki_session_join(session)
 			}
+			// Drain VideoToolbox before fini: an in-flight decode error would otherwise ask the freed
+			// session for a keyframe.
+			decoder.shutdown()
 			chiaki_session_fini(session)
 			chiaki_opus_decoder_fini(opus)
-			decoder.invalidate()
 			audio.stop()
 			session.deallocate()
 			opus.deallocate()
@@ -186,9 +250,6 @@ final class PSSession: StreamBackend, Identifiable {
 	}
 
 	// MARK: - Input (GamepadInput queue)
-
-	private static let touchpadWidth: Float = 1919
-	private static let touchpadHeight: Float = 1079
 
 	private func send(_ pad: GamepadState, eventTime: TimeInterval) {
 		guard !stopped else { return }
@@ -213,16 +274,22 @@ final class PSSession: StreamBackend, Identifiable {
 
 	private func sendMotion(_ sample: MotionSample) {
 		guard !stopped else { return }
-		// GameController and libchiaki (SDL convention) both use rad/s and g. Axis orientation may need
-		// adjusting per controller; verify with a gyro-aiming game before relying on it.
+		// MotionSample is already in libchiaki's SDL/DualSense frame (rad/s and g); see GamepadInput.motionSample.
+		lastAccel = sample.acceleration
 		let timestamp = UInt32(truncatingIfNeeded: UInt64(sample.timestamp * 1_000_000))
 		chiaki_orientation_tracker_update(&orientation,
 			sample.gyro.x, sample.gyro.y, sample.gyro.z,
 			sample.acceleration.x, sample.acceleration.y, sample.acceleration.z,
-			&accelZero, true, timestamp)
+			&accelZero, false, timestamp)
 		chiaki_orientation_tracker_apply_to_controller_state(&orientation, &controllerState)
 		var s = controllerState
 		_ = chiaki_session_set_controller_state(session, &s)
+	}
+
+	/// The game asked to recentre motion: the current pose becomes neutral.
+	private func resetMotion() {
+		chiaki_accel_new_zero_set_active(&accelZero, lastAccel.x, lastAccel.y, lastAccel.z, false)
+		chiaki_orientation_tracker_init(&orientation)
 	}
 
 	private func updateTouches(_ s: inout ChiakiControllerState, _ touches: [Int: SIMD2<Float>]) {
@@ -230,10 +297,10 @@ final class PSSession: StreamBackend, Identifiable {
 			let position = touches[slot]
 			switch (position, touchIDs[slot]) {
 			case (let p?, nil):
-				let id = chiaki_controller_state_start_touch(&s, UInt16(p.x * Self.touchpadWidth), UInt16(p.y * Self.touchpadHeight))
+				let id = chiaki_controller_state_start_touch(&s, UInt16(p.x * touchpadSize.x), UInt16(p.y * touchpadSize.y))
 				if id >= 0 { touchIDs[slot] = id }
 			case (let p?, let id?):
-				chiaki_controller_state_set_touch_pos(&s, UInt8(id), UInt16(p.x * Self.touchpadWidth), UInt16(p.y * Self.touchpadHeight))
+				chiaki_controller_state_set_touch_pos(&s, UInt8(id), UInt16(p.x * touchpadSize.x), UInt16(p.y * touchpadSize.y))
 			case (nil, let id?):
 				chiaki_controller_state_stop_touch(&s, UInt8(id))
 				touchIDs[slot] = nil
@@ -260,6 +327,19 @@ final class PSSession: StreamBackend, Identifiable {
 
 	private static func axis(_ value: Float) -> Int16 {
 		Int16(clamping: Int(min(max(value, -1), 1) * Float(Int16.max)))
+	}
+
+	// MARK: - Haptics (network thread)
+
+	/// Same gate and floor as chiaki-ng's desktop client, so faint noise doesn't buzz and soft effects are felt.
+	private func pushHaptics(left: Float, right: Float) {
+		func shape(_ v: Float) -> Float {
+			guard v >= 0.0015 else { return 0 }
+			return min(max(v, 0.008), 1)
+		}
+		let l = shape(left), r = shape(right)
+		guard l > 0 || r > 0 else { return }
+		feedback.hapticEnvelope(left: l, right: r)
 	}
 
 	// MARK: - Stats (main thread)
@@ -302,13 +382,39 @@ final class PSSession: StreamBackend, Identifiable {
 		stats = s
 	}
 
+	/// After an FEC failure libchiaki drops every frame until an IDR arrives and never asks again if that IDR
+	/// is lost too. Keep asking every 300 ms until a frame decodes (up to ~10 s).
+	private func watchForKeyframe(since failure: CFTimeInterval) {
+		guard idrWatchdog == nil, !stopped else { return }
+		var tries = 0
+		idrWatchdog = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] timer in
+			guard let self, !self.stopped, self.decoder.lastFrameTime < failure, tries < 33 else {
+				timer.invalidate()
+				self?.idrWatchdog = nil
+				return
+			}
+			tries += 1
+			self.decoder.requestKeyframe()
+		}
+	}
+
 	// MARK: - Events (libchiaki session thread)
+
+	private static func intensityScale(_ intensity: ChiakiDualSenseEffectIntensity, medium: Float, weak: Float) -> Float {
+		switch intensity {
+		case Off: 0
+		case Weak: weak
+		case Medium: medium
+		default: 1
+		}
+	}
 
 	private func handle(_ event: ChiakiEvent) {
 		switch event.type {
 		case CHIAKI_EVENT_CONNECTED:
 			DispatchQueue.main.async {
 				guard !self.stopped else { return }
+				self.connected = true
 				self.state = .streaming
 				self.input.start()
 				self.startStats()
@@ -323,6 +429,18 @@ final class PSSession: StreamBackend, Identifiable {
 			let left = withUnsafeBytes(of: t.left) { Array($0) }
 			let right = withUnsafeBytes(of: t.right) { Array($0) }
 			feedback.setTriggerEffects(leftMode: t.type_left, left: left, rightMode: t.type_right, right: right)
+		case CHIAKI_EVENT_HAPTIC_INTENSITY:
+			// The console's Settings › Accessories › Controllers vibration intensity (same scale as chiaki-ng)
+			feedback.setHapticIntensity(Self.intensityScale(event.intensity, medium: 0.5, weak: 0.33))
+		case CHIAKI_EVENT_TRIGGER_INTENSITY:
+			// Apple has no trigger power setting, so effect strengths are scaled instead
+			feedback.setTriggerIntensity(Self.intensityScale(event.intensity, medium: 0.6, weak: 0.35))
+		case CHIAKI_EVENT_MOTION_RESET:
+			input.queue.async { [weak self] in self?.resetMotion() }
+		case CHIAKI_EVENT_VIDEO_FEC_FAILURE:
+			if !event.video_fec_failure.idr_request_sent { decoder.requestKeyframe() }
+			let failure = CACurrentMediaTime()
+			DispatchQueue.main.async { self.watchForKeyframe(since: failure) }
 		case CHIAKI_EVENT_LED_COLOR:
 			let led = withUnsafeBytes(of: event.led_state) { Array($0) }
 			feedback.setLight(red: Float(led[0]) / 255, green: Float(led[1]) / 255, blue: Float(led[2]) / 255)
@@ -330,14 +448,25 @@ final class PSSession: StreamBackend, Identifiable {
 			feedback.setPlayerIndex(Int(event.player_index))
 		case CHIAKI_EVENT_QUIT:
 			let quit = event.quit
+			let isError = chiaki_quit_reason_is_error(quit.reason)
 			var message: String?
-			if chiaki_quit_reason_is_error(quit.reason) {
+			if isError {
 				message = String(cString: chiaki_quit_reason_string(quit.reason))
 				if let detail = quit.reason_str { message! += "\n" + String(cString: detail) }
 			}
+			// Retrying won't help when another device is streaming or the console needs an update
+			let retryable = isError
+				&& quit.reason != CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE
+				&& quit.reason != CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH
 			DispatchQueue.main.async {
 				self.feedback.reset()
-				self.state = .ended(message: message)
+				if retryable, !self.connected, !self.stopped, self.attempt < Self.maxAttempts,
+				   CACurrentMediaTime() - self.startedAt < Self.retryWindow, let onRetry = self.onRetry {
+					self.state = .reconnecting
+					onRetry()
+				} else {
+					self.state = .ended(message: message)
+				}
 			}
 		default:
 			break

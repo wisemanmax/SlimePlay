@@ -21,6 +21,39 @@ final class ChiakiLogger {
 			default: ChiakiLogger.os.info("\(text, privacy: .public)")
 			}
 		}, nil)
+		Self.prioritizeThreads()
+	}
+
+	/// libchiaki creates its threads with default priority but lets the app hook each one as it starts.
+	/// The network, send and feedback threads carry video, audio and input, so they get the highest QoS;
+	/// names make them easy to find in Instruments.
+	private static func prioritizeThreads() {
+		chiaki_thread_set_affinity_cb({ name, _ in
+			let label: String
+			var qos = QOS_CLASS_USER_INITIATED
+			switch name {
+			case CHIAKI_THREAD_NAME_TAKION:
+				label = "takion"
+				qos = QOS_CLASS_USER_INTERACTIVE
+			case CHIAKI_THREAD_NAME_TAKION_SEND:
+				label = "takion-send"
+				qos = QOS_CLASS_USER_INTERACTIVE
+			case CHIAKI_THREAD_NAME_FEEDBACK:
+				label = "feedback"
+				qos = QOS_CLASS_USER_INTERACTIVE
+			case CHIAKI_THREAD_NAME_GKCRYPT:
+				label = "gkcrypt"
+				qos = QOS_CLASS_USER_INTERACTIVE
+			case CHIAKI_THREAD_NAME_CTRL: label = "ctrl"
+			case CHIAKI_THREAD_NAME_CONGESTION: label = "congestion"
+			case CHIAKI_THREAD_NAME_SESSION: label = "session"
+			case CHIAKI_THREAD_NAME_DISCOVERY, CHIAKI_THREAD_NAME_DISCOVERY_SVC: label = "discovery"
+			case CHIAKI_THREAD_NAME_REGIST: label = "regist"
+			default: label = "other"
+			}
+			pthread_set_qos_class_self_np(qos, 0)
+			_ = pthread_setname_np("chiaki.\(label)")
+		}, nil)
 	}
 
 	private static let os = Logger(subsystem: "SlimePlay", category: "chiaki")

@@ -15,7 +15,7 @@ vertex VOut fullscreen_vertex(uint vid [[vertex_id]]) {
 	return out;
 }
 
-// Must match ColorParams in MetalPresenter.swift (64 bytes).
+// Must match ColorParams in MetalPresenter.swift (80 bytes).
 struct ColorParams {
 	float4 r0;
 	float4 r1;
@@ -24,6 +24,8 @@ struct ColorParams {
 	float cOffset;
 	float yScale;
 	float cScale;
+	float2 chromaOffset; // left-sited 4:2:0: chroma sampled half a luma pixel to the right
+	float2 padding;
 };
 
 // Biplanar 4:2:0 (NV12 / P010) → R'G'B'. Output stays in the source transfer function
@@ -35,7 +37,7 @@ fragment float4 yuv_fragment(VOut in [[stage_in]],
                              constant ColorParams &p [[buffer(0)]]) {
 	constexpr sampler s(filter::linear, address::clamp_to_edge);
 	float y = (luma.sample(s, in.uv).r - p.yOffset) * p.yScale;
-	float2 c = (chroma.sample(s, in.uv).rg - p.cOffset) * p.cScale;
+	float2 c = (chroma.sample(s, in.uv + p.chromaOffset).rg - p.cOffset) * p.cScale;
 	float3 yuv = float3(y, c);
 	float3 rgb = float3(dot(p.r0.xyz, yuv), dot(p.r1.xyz, yuv), dot(p.r2.xyz, yuv));
 	return float4(saturate(rgb), 1.0);
