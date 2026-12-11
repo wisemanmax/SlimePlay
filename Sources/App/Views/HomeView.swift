@@ -2,7 +2,6 @@ import SwiftUI
 
 struct HomeView: View {
 	let store: ConsoleStore
-	@Bindable var settings: AppSettings
 	@Bindable var router: AppRouter
 	let play: (SavedConsole) -> Void
 	let playPC: (SavedPC, PCApp) -> Void
@@ -10,7 +9,6 @@ struct HomeView: View {
 	let playXbox: (XboxConsole) -> Void
 
 	@Environment(\.scenePhase) private var scenePhase
-	@State private var showSettings = false
 	/// Bumped when the app comes back to the front (or on refresh), so every card probes its console again.
 	@State private var refreshToken = 0
 
@@ -55,27 +53,6 @@ struct HomeView: View {
 		.background(BrandBackground())
 		.navigationTitle("SlimePlay")
 		.toolbar { toolbar }
-		.sheet(isPresented: $router.showPair) {
-			NavigationStack { PairConsoleView(store: store, settings: settings) }
-		}
-		.sheet(isPresented: $router.showAddPC) {
-			NavigationStack { AddPCView(store: store) }
-		}
-		.sheet(isPresented: $router.showXboxSignIn) {
-			NavigationStack {
-				XboxSignInView { Task { await xbox.loadAccount() } }
-			}
-		}
-#if !os(macOS)
-		.sheet(isPresented: $showSettings) {
-			NavigationStack {
-				SettingsView(settings: settings, xbox: xbox, onXboxSignIn: {
-					// Once the settings sheet has gone
-					DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { router.showXboxSignIn = true }
-				})
-			}
-		}
-#endif
 		// Consoles paired on another device arrive through iCloud Keychain while the app is in the background,
 		// so reload whenever the app comes back (Apple TV and Mac have no pull-to-refresh).
 		.onChange(of: scenePhase) { _, phase in
@@ -132,12 +109,6 @@ struct HomeView: View {
 				Label("Settings", systemImage: "gearshape")
 			}
 			.help("Settings")
-		}
-#else
-		ToolbarItem(placement: .primaryAction) {
-			Button { showSettings = true } label: {
-				Label("Settings", systemImage: "gearshape")
-			}
 		}
 #endif
 	}

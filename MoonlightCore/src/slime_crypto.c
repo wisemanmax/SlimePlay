@@ -3,6 +3,7 @@
 #include "slime_moonlight.h"
 
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
@@ -102,6 +103,16 @@ int slime_aes128_ecb(const uint8_t key[16], const uint8_t *in, size_t length, ui
 	ok = ok && EVP_CipherFinal_ex(ctx, out + written, &final_written) == 1;
 	EVP_CIPHER_CTX_free(ctx);
 	return ok && (size_t)(written + final_written) == length ? 0 : -1;
+}
+
+int slime_cert_is_self_signed(const char *cert_pem) {
+	X509 *cert = pem_to_cert(cert_pem);
+	if (!cert) return 0;
+	EVP_PKEY *key = X509_get0_pubkey(cert);
+	int ok = key && X509_verify(cert, key) == 1;
+	X509_free(cert);
+	ERR_clear_error();
+	return ok ? 1 : 0;
 }
 
 int slime_cert_signature(const char *cert_pem, uint8_t **signature, size_t *signature_length) {

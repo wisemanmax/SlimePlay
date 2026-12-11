@@ -24,14 +24,26 @@ final class PCSession: StreamBackend, Identifiable {
 	@ObservationIgnored let input = GamepadInput()
 	@ObservationIgnored let desktop = DesktopInput()
 	@ObservationIgnored let pointerInput = PointerInput()
+	/// The controller drives the PC's mouse instead of a gamepad (see PadMouse). Main thread.
+	private(set) var controllerMouse = false
+	/// What the host agreed to encrypt, for the HUD. Main thread.
+	@ObservationIgnored private var encryption = ""
+	@ObservationIgnored private let padMouse: PadMouse
+	// Controller input queue
+	@ObservationIgnored private var padMouseOn = false
+	@ObservationIgnored private var modeChordTimer: DispatchWorkItem?
+	/// View + Menu were held to switch modes: hidden from the PC until both are let go.
+	@ObservationIgnored private var modeChordFired = false
 	@ObservationIgnored private let feedback = ControllerFeedback()
 	@ObservationIgnored private let meter: LatencyMeter
-	@ObservationIgnored private let audio = AudioPlayer()
+	@ObservationIgnored private let audio: AudioPlayer
 	@ObservationIgnored private let pc: SavedPC
 	@ObservationIgnored private let app: PCApp
 	@ObservationIgnored private let stream: PCStreamSettings.Resolved
 	@ObservationIgnored private let playAudioOnPC: Bool
 	@ObservationIgnored private let motion: Bool
+	/// Main thread.
+	@ObservationIgnored private(set) var connectionLost = false
 	/// LiStartConnection and LiStopConnection block, so they run here, in order. Shared by every PC session:
 	/// moonlight-common-c allows one connection at a time, so a reconnect waits for the old one to stop.
 	private static let control = DispatchQueue(label: "SlimePlay.moonlight", qos: .userInitiated)
@@ -54,33 +66,118 @@ final class PCSession: StreamBackend, Identifiable {
 	@ObservationIgnored private var activeTouches: Set<Int> = []
 
 	private static let log = Logger(subsystem: "SlimePlay", category: "moonlight")
+
+	private static let troubleWords = ["fail", "error", "lost", "drop", "overflow", "timeout", "timed out", "unable",
+	                                   "invalid", "terminat", "unexpected", "recover", "idr", "poor", "stall", "waiting for"]
+	private static func worthKeeping(_ line: String) -> Bool {
+		let lower = line.lowercased()
+		return troubleWords.contains { lower.contains($0) }
+	}
 	private static weak var current: PCSession?
 
-	init(pc: SavedPC, app: PCApp, settings: PCStreamSettings, display: MetalPresenter.Options, motion: Bool,
+	init(pc: SavedPC, app: PCApp, settings: PCStreamSettings, display: MetalPresenter.Options,
+	     audio: AudioPlayer.Options, controls: ControlOptions,
 	     screenSize: CGSize, screenFPS: Int, hdrAvailable: Bool) throws {
 		self.pc = pc
 		self.app = app
-		self.motion = motion
+		self.audio = AudioPlayer(options: audio)
+		padMouse = PadMouse(queue: input.queue)
+		motion = controls.motion
 		playAudioOnPC = settings.playAudioOnPC
 		stream = settings.resolved(screenSize: screenSize, screenFPS: screenFPS, hdrAvailable: hdrAvailable && app.supportsHDR)
 		title = app.title == "Desktop" ? pc.name : "\(app.title) · \(pc.name)"
 		let meter = LatencyMeter()
 		self.meter = meter
 		guard let presenter = MetalPresenter(meter: meter) else { throw PSSession.SessionError.noMetal }
-		var options = display
-		options.streamFPS = stream.fps
-		presenter.apply(options)
+		presenter.apply(display)
+		presenter.streamFPS = stream.fps
 		self.presenter = presenter
 		input.keyboardAsGamepad = false
-		input.motionEnabled = motion
+		input.configure(controls)
+		feedback.configure(controls)
+		desktop.invertScroll = controls.invertScroll
 		// Touch on iPhone/iPad drives the PC's mouse instead of on-screen controls
+		pointerInput.speed = controls.pointerSpeed
+		pointerInput.invertScroll = controls.invertScroll
 		pointerInput.onMove = { dx, dy in _ = LiSendMouseMoveEvent(dx, dy) }
 		pointerInput.onButton = { button, down in Self.sendMouseButton(button, down) }
 		pointerInput.onScroll = { amount in _ = LiSendHighResScrollEvent(amount) }
+		// The on-screen keyboard: text goes as text (any layout, emoji included), editing keys as key presses
+		pointerInput.onText = { text in
+			let bytes = Array(text.utf8CString.dropLast())
+			_ = LiSendUtf8TextEvent(bytes, UInt32(bytes.count))
+		}
+		pointerInput.onKey = { key, down in
+			_ = LiSendKeyboardEvent(Int16(bitPattern: key), CChar(down ? KEY_ACTION_DOWN : KEY_ACTION_UP), 0)
+		}
 	}
 
 	var maxAttempts: Int { 1 }
 	var pointer: PointerInput? { pointerInput }
+	var supportsControllerMouse: Bool { true }
+	var shortcuts: [HostShortcut] { PCShortcuts.all }
+
+	private static func modifier(for key: UInt16) -> DesktopInput.Modifiers {
+		switch key {
+		case 0xA0, 0xA1: .shift
+		case 0xA2, 0xA3: .control
+		case 0xA4, 0xA5: .alt
+		case 0x5B, 0x5C: .meta
+		default: []
+		}
+	}
+
+	/// Runs the shortcut's steps in order on the keyboard's queue, so they can't interleave with real key presses.
+	func send(_ shortcut: HostShortcut) {
+		guard !stopped, state == .streaming else { return }
+		SessionLog.current?.event("shortcut", shortcut.title)
+		run(shortcut.steps[...])
+	}
+
+	private func run(_ steps: ArraySlice<HostShortcut.Step>) {
+		guard let step = steps.first else { return }
+		let rest = steps.dropFirst()
+		let queue = desktop.queue
+		queue.async { [weak self] in
+			guard let self, !self.stopped else { return }
+			switch step {
+			case .keys(let keys):
+				// Pressed in order, held briefly, released in reverse
+				var held = DesktopInput.Modifiers()
+				for key in keys {
+					held.formUnion(Self.modifier(for: key))
+					_ = LiSendKeyboardEvent(Int16(bitPattern: key), CChar(KEY_ACTION_DOWN), CChar(bitPattern: held.rawValue))
+				}
+				queue.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+					for key in keys.reversed() {
+						held.subtract(Self.modifier(for: key))
+						_ = LiSendKeyboardEvent(Int16(bitPattern: key), CChar(KEY_ACTION_UP), CChar(bitPattern: held.rawValue))
+					}
+					queue.asyncAfter(deadline: .now() + 0.03) { self?.run(rest) }
+				}
+			case .text(let text):
+				let bytes = Array(text.utf8CString.dropLast())
+				_ = LiSendUtf8TextEvent(bytes, UInt32(bytes.count))
+				self.run(rest)
+			case .wait(let seconds):
+				queue.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.run(rest) }
+			}
+		}
+	}
+
+	/// Switches the controller between a gamepad and a mouse for the PC. Main thread.
+	func setControllerMouse(_ on: Bool) {
+		guard !stopped, on != controllerMouse else { return }
+		controllerMouse = on
+		SessionLog.current?.event("controller-mode", on ? "mouse" : "gamepad")
+		input.queue.async { [self] in
+			padMouseOn = on
+			padMouse.reset()
+			// Whatever the pad was holding as a gamepad is let go
+			if on { sendGamepad(GamepadState()) }
+		}
+	}
+
 	var hostAction: HostAction? {
 		HostAction(title: app.title == "Desktop" ? "Disconnect and End Session on PC" : "Quit \(app.title) on PC",
 		           systemImage: "xmark.square.fill")
@@ -93,7 +190,16 @@ final class PCSession: StreamBackend, Identifiable {
 		AudioPlayer.prepareSession()
 		slime_ml_set_log { message in
 			guard let message else { return }
-			PCSession.log.info("\(String(cString: message).trimmingCharacters(in: .newlines), privacy: .public)")
+			let raw = String(cString: message).trimmingCharacters(in: .newlines)
+#if DEBUG
+			let text = raw
+#else
+			// The system log outlives the app; addresses and the like stay out of it
+			let text = Redactor.clean(raw)
+#endif
+			PCSession.log.info("\(text, privacy: .public)")
+			// moonlight-common-c has one log level; keep the lines that say something went wrong
+			if PCSession.worthKeeping(text) { SessionLog.current?.core(text, error: false) }
 		}
 		Task { [weak self] in await self?.launch() }
 	}
@@ -109,8 +215,10 @@ final class PCSession: StreamBackend, Identifiable {
 				throw NvHTTP.NvError.server(409, "Another app is already running on the PC. Quit it there, or from the PC's menu in SlimePlay, then try again.")
 			}
 
+			// Only the first four bytes of the IV are random: they are the key ID the host is told, and the host
+			// builds its copy of the IV from that ID followed by zeros
 			var key = [UInt8](repeating: 0, count: 16), iv = [UInt8](repeating: 0, count: 16)
-			guard slime_random(&key, 16) == 0, slime_random(&iv, 16) == 0 else { throw NvHTTP.NvError.identity }
+			guard slime_random(&key, 16) == 0, slime_random(&iv, 4) == 0 else { throw NvHTTP.NvError.identity }
 			let keyID = Int32(bitPattern: UInt32(iv[0]) << 24 | UInt32(iv[1]) << 16 | UInt32(iv[2]) << 8 | UInt32(iv[3]))
 			let url = try await http.launch(NvHTTP.LaunchRequest(
 				appID: app.id, width: stream.width, height: stream.height, fps: stream.fps, hdr: stream.hdr,
@@ -143,7 +251,7 @@ final class PCSession: StreamBackend, Identifiable {
 		server.serverInfoAppVersion = cString(info.appVersion)
 		server.serverInfoGfeVersion = info.gfeVersion.map { cString($0) }
 		server.rtspSessionUrl = cString(rtspURL)
-		server.serverCodecModeSupport = Int32(info.codecModeSupport)
+		server.serverCodecModeSupport = Int32(truncatingIfNeeded: info.codecModeSupport)
 
 		var config = STREAM_CONFIGURATION()
 		LiInitializeStreamConfiguration(&config)
@@ -158,7 +266,9 @@ final class PCSession: StreamBackend, Identifiable {
 		config.clientRefreshRateX100 = Int32(stream.fps * 100)
 		config.colorSpace = stream.hdr ? COLORSPACE_REC_2020 : COLORSPACE_REC_709
 		config.colorRange = COLOR_RANGE_LIMITED
-		config.encryptionFlags = Int32(ENCFLG_AUDIO)
+		// Video too, where the host offers it (Sunshine and Apollo: "LAN encryption mode" in their Network settings;
+		// off by default at home). Input and control are always encrypted. The HUD says what was agreed.
+		config.encryptionFlags = Int32(ENCFLG_AUDIO | ENCFLG_VIDEO)
 		withUnsafeMutableBytes(of: &config.remoteInputAesKey) { $0.copyBytes(from: key) }
 		withUnsafeMutableBytes(of: &config.remoteInputAesIv) { $0.copyBytes(from: iv) }
 
@@ -168,7 +278,10 @@ final class PCSession: StreamBackend, Identifiable {
 		listener.stageFailed = { stage, error in PCSession.current?.stageFailed(stage: stage, error: error) }
 		listener.connectionStarted = { PCSession.current?.connectionStarted() }
 		listener.connectionTerminated = { error in PCSession.current?.connectionTerminated(error: error) }
-		listener.connectionStatusUpdate = { status in PCSession.current?.poor.withLock { $0 = status == CONN_STATUS_POOR } }
+		listener.connectionStatusUpdate = { status in
+			PCSession.current?.poor.withLock { $0 = status == CONN_STATUS_POOR }
+			SessionLog.current?.event("connection", status == CONN_STATUS_POOR ? "poor" : "okay")
+		}
 		listener.rumble = { _, low, high in
 			PCSession.current?.feedback.rumble(low: Float(low) / 65535, high: Float(high) / 65535)
 		}
@@ -226,6 +339,15 @@ final class PCSession: StreamBackend, Identifiable {
 
 	func press(_ button: GamepadButtons) { input.tap(button) }
 
+	func setVolume(_ volume: Float) {
+		audio.setVolume(volume)
+	}
+
+	func refreshVideo() {
+		guard !stopped, state == .streaming else { return }
+		decoder?.reset()
+	}
+
 	func setAppActive(_ active: Bool) {
 		guard !stopped else { return }
 		input.setInactive(!active)
@@ -264,6 +386,11 @@ final class PCSession: StreamBackend, Identifiable {
 	func stop() {
 		guard !stopped else { return }
 		stopped = true
+		input.queue.sync {
+			modeChordTimer?.cancel()
+			modeChordTimer = nil
+			padMouse.reset()
+		}
 		input.stop()
 		desktop.stop()
 		feedback.stop()
@@ -287,6 +414,9 @@ final class PCSession: StreamBackend, Identifiable {
 	private func connectionStarted() {
 		DispatchQueue.main.async { [self] in
 			guard !stopped else { return }
+			let agreed = slime_ml_encryption()
+			encryption = agreed & 2 != 0 ? "Encrypted" : agreed & 4 != 0 ? "Video not encrypted" : "Not encrypted"
+			SessionLog.current?.event("encryption", "control \(agreed & 1 != 0), video \(agreed & 2 != 0), audio \(agreed & 4 != 0)")
 			state = .streaming
 			input.start()
 			desktop.start()
@@ -296,6 +426,7 @@ final class PCSession: StreamBackend, Identifiable {
 
 	private func stageFailed(stage: Int32, error: Int32) {
 		let name = LiGetStageName(stage).map { String(cString: $0) } ?? "stage \(stage)"
+		SessionLog.current?.event("stage-failed", "\(name), error \(error)")
 		DispatchQueue.main.async { [self] in
 			guard !stopped else { return }
 			state = .ended(message: Self.advice(stage: name, error: error))
@@ -310,10 +441,12 @@ final class PCSession: StreamBackend, Identifiable {
 			case ML_ERROR_GRACEFUL_TERMINATION:
 				state = .ended(message: nil)
 			case ML_ERROR_NO_VIDEO_TRAFFIC:
+				connectionLost = true
 				state = .ended(message: "No video arrived from the PC. A firewall on the PC may be blocking UDP ports 47998–48000.\n\nDetails: error \(error)")
 			case ML_ERROR_PROTECTED_CONTENT:
 				state = .ended(message: "The PC is showing protected content that can't be streamed.")
 			default:
+				connectionLost = true
 				state = .ended(message: "The connection to the PC was lost.\n\nDetails: error \(error)")
 			}
 		}
@@ -372,6 +505,15 @@ final class PCSession: StreamBackend, Identifiable {
 		desktop.onMouseMove = { dx, dy in _ = LiSendMouseMoveEvent(dx, dy) }
 		desktop.onMouseButton = { button, down in Self.sendMouseButton(button, down) }
 		desktop.onScroll = { amount in _ = LiSendHighResScrollEvent(amount) }
+		padMouse.invertScroll = desktop.invertScroll
+		padMouse.onMove = { dx, dy in _ = LiSendMouseMoveEvent(dx, dy) }
+		padMouse.onButton = { button, down in Self.sendMouseButton(button, down) }
+		padMouse.onScroll = { amount in _ = LiSendHighResScrollEvent(amount) }
+		padMouse.onHorizontalScroll = { amount in _ = LiSendHighResHScrollEvent(amount) }
+		padMouse.onKey = { key, down in
+			_ = LiSendKeyboardEvent(Int16(bitPattern: key), CChar(down ? KEY_ACTION_DOWN : KEY_ACTION_UP), 0)
+		}
+		padMouse.onShortcut = { [weak self] keys in self?.run(ArraySlice([HostShortcut.Step.keys(keys)])) }
 	}
 
 	private static func sendMouseButton(_ button: DesktopInput.MouseButton, _ down: Bool) {
@@ -406,18 +548,59 @@ final class PCSession: StreamBackend, Identifiable {
 		_ = LiSendControllerArrivalEvent(0, 0x1, UInt8(type), UInt32(bitPattern: supported), UInt16(capabilities))
 	}
 
-	private func sendController(_ pad: GamepadState, eventTime: TimeInterval) {
+	/// How long View + Menu (Create + Options) are held to switch the controller between gamepad and mouse.
+	private static let modeChordHold = 0.6
+	private static let modeChord: GamepadButtons = [.view, .menu]
+
+	/// Watches for the mode combination and keeps its two buttons from the PC once it has fired. Input queue.
+	private func filterModeChord(_ pad: GamepadState) -> GamepadState {
+		// With both shoulders as well it's the stream menu's combination, not this one
+		let held = pad.buttons.isSuperset(of: Self.modeChord) && !pad.buttons.isSuperset(of: GamepadInput.escapeChord)
+		if held {
+			if modeChordTimer == nil, !modeChordFired {
+				let work = DispatchWorkItem { [weak self] in
+					guard let self, !self.stopped else { return }
+					modeChordTimer = nil
+					modeChordFired = true
+					padMouse.forget(Self.modeChord)
+					sendGamepad(GamepadState())
+					DispatchQueue.main.async { self.setControllerMouse(!self.controllerMouse) }
+				}
+				modeChordTimer = work
+				input.queue.asyncAfter(deadline: .now() + Self.modeChordHold, execute: work)
+			}
+		} else {
+			modeChordTimer?.cancel()
+			modeChordTimer = nil
+			if pad.buttons.isDisjoint(with: Self.modeChord) { modeChordFired = false }
+		}
+		guard modeChordFired else { return pad }
+		var filtered = pad
+		filtered.buttons.subtract(Self.modeChord)
+		return filtered
+	}
+
+	private func sendController(_ state: GamepadState, eventTime: TimeInterval) {
 		guard !stopped else { return }
+		let pad = filterModeChord(state)
+		if padMouseOn {
+			padMouse.update(pad)
+		} else {
+			sendGamepad(pad)
+		}
+		if eventTime > 0 {
+			let delay = CACurrentMediaTime() - eventTime
+			if delay >= 0, delay < 0.5 { meter.record(.input, ms: delay * 1000) }
+		}
+	}
+
+	private func sendGamepad(_ pad: GamepadState) {
 		let flags = Self.buttonMap.reduce(Int32(0)) { pad.buttons.contains($1.0) ? $0 | $1.1 : $0 }
 		// GameStream sticks are y-up, like GameController
 		_ = LiSendMultiControllerEvent(0, 0x1, flags,
 			UInt8(min(max(pad.leftTrigger, 0), 1) * 255), UInt8(min(max(pad.rightTrigger, 0), 1) * 255),
 			Self.axis(pad.leftStick.x), Self.axis(pad.leftStick.y), Self.axis(pad.rightStick.x), Self.axis(pad.rightStick.y))
 		sendTouches(pad.touches)
-		if eventTime > 0 {
-			let delay = CACurrentMediaTime() - eventTime
-			if delay >= 0, delay < 0.5 { meter.record(.input, ms: delay * 1000) }
-		}
 	}
 
 	private func sendTouches(_ touches: [Int: SIMD2<Float>]) {
@@ -486,6 +669,7 @@ final class PCSession: StreamBackend, Identifiable {
 		s.outputHeight = Int(presenter.lastOutputSize.height)
 		s.upscaler = presenter.lastUpscaler
 		s.hdr = presenter.lastHDR
+		s.encryption = encryption
 		s.decodeMs = window.summaries[.decode] ?? .init()
 		s.gpuMs = window.summaries[.gpu] ?? .init()
 		s.displayMs = window.summaries[.display] ?? .init()
@@ -493,6 +677,7 @@ final class PCSession: StreamBackend, Identifiable {
 		s.inputMs = window.summaries[.input] ?? .init()
 		s.audioUnderruns = audioStats.underruns
 		s.audioDroppedMs = audioStats.droppedMs
+		s.audioBufferMs = audio.bufferMs
 		s.poorConnection = poor.withLock { $0 }
 		stats = s
 	}

@@ -120,6 +120,30 @@ struct ConsoleIcon: View {
 	}
 }
 
+/// A picture shaped like an app icon on the Home Screen (Settings › Appearance).
+struct AppIconPreview: View {
+	let image: Image?
+	var size: CGFloat = 60
+
+	var body: some View {
+		let shape = RoundedRectangle(cornerRadius: size * 0.2237, style: .continuous)
+		Group {
+			if let image {
+				image
+					.resizable()
+					.interpolation(.high)
+			} else {
+				// No picture to show (the app's own icon can't be read back on every platform)
+				shape.fill(.white.opacity(0.08))
+					.overlay { Image(systemName: "app.dashed").font(.system(size: size * 0.5)).foregroundStyle(.secondary) }
+			}
+		}
+		.frame(width: size, height: size)
+		.clipShape(shape)
+		.accessibilityHidden(true)
+	}
+}
+
 /// "PS5" / "PS4" capsule.
 struct ModelBadge: View {
 	let model: String

@@ -221,7 +221,9 @@ actor XboxAuth {
 		      let settings = json["offeringSettings"] as? [String: Any],
 		      let regions = settings["regions"] as? [[String: Any]] else { throw AuthError.unexpectedReply }
 		let region = regions.first { $0["isDefault"] as? Bool == true } ?? regions.first
-		guard let base = (region?["baseUri"] as? String).flatMap(URL.init(string:)) else { throw AuthError.unexpectedReply }
+		// The streaming token goes to this address, so it has to be Microsoft's: https, on xboxlive.com
+		guard let base = (region?["baseUri"] as? String).flatMap(URL.init(string:)), base.scheme == "https",
+		      let host = base.host?.lowercased(), host.hasSuffix(".xboxlive.com") else { throw AuthError.unexpectedReply }
 		let duration = (json["durationInSeconds"] as? Double) ?? 14_400
 		let token = StreamingToken(gsToken: gsToken, baseURI: base, expires: Date().addingTimeInterval(duration))
 		streaming = token
@@ -286,7 +288,7 @@ actor XboxAuth {
 		request.setValue("no-store, must-revalidate, no-cache", forHTTPHeaderField: "Cache-Control")
 		request.httpBody = formEncode(form)
 		request.timeoutInterval = 15
-		let (data, response) = try await URLSession.shared.data(for: request)
+		let (data, response) = try await URLSession.account.data(for: request)
 		return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
 	}
 
@@ -303,7 +305,7 @@ actor XboxAuth {
 		for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
 		request.httpBody = try JSONSerialization.data(withJSONObject: body)
 		request.timeoutInterval = 15
-		let (data, response) = try await URLSession.shared.data(for: request)
+		let (data, response) = try await URLSession.account.data(for: request)
 		let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 		guard (200..<300).contains(status) else {
 			// XSTS explains refusals with an XErr code

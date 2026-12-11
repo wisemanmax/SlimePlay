@@ -2,6 +2,7 @@ import ChiakiCore
 import Foundation
 import GameController
 import Observation
+import os
 import QuartzCore
 
 /// One PS5/PS4 Remote Play session (one ChiakiSession), wired into the shared low-latency pipeline:
@@ -28,13 +29,16 @@ final class PSSession: StreamBackend, Identifiable {
 
 	var maxAttempts: Int { Self.attemptLimit }
 	var hostAction: HostAction? { HostAction(title: "Put Console in Rest Mode", systemImage: "moon.fill") }
+	var hasTouchpad: Bool { true }
+	/// Main thread.
+	@ObservationIgnored private(set) var connectionLost = false
 
 	@ObservationIgnored let presenter: MetalPresenter
 	@ObservationIgnored let input = GamepadInput()
 	@ObservationIgnored private let feedback = ControllerFeedback()
 	@ObservationIgnored private let meter: LatencyMeter
 	@ObservationIgnored private let decoder: VideoDecoder
-	@ObservationIgnored private let audio = AudioPlayer()
+	@ObservationIgnored private let audio: AudioPlayer
 	@ObservationIgnored private let session: UnsafeMutablePointer<ChiakiSession>
 	@ObservationIgnored private let opus: UnsafeMutablePointer<ChiakiOpusDecoder>
 	/// self as passed to C callbacks; held until the session thread has joined.
@@ -54,9 +58,11 @@ final class PSSession: StreamBackend, Identifiable {
 	@ObservationIgnored private var lastAccel = SIMD3<Float>(0, 1, 0)
 
 	init(address: String, registration: RegisteredConsole, nickname: String,
-	     settings: PSStreamSettings, display: MetalPresenter.Options, motion: Bool, attempt: Int = 1) throws {
+	     settings: PSStreamSettings, display: MetalPresenter.Options, audio: AudioPlayer.Options,
+	     controls: ControlOptions, attempt: Int = 1) throws {
 		title = nickname.isEmpty ? registration.nickname : nickname
 		self.attempt = attempt
+		self.audio = AudioPlayer(options: audio)
 		// PS5 touchpad coordinates are 1920×1080, PS4's 1920×942 (maximum values one less)
 		touchpadSize = registration.isPS5 ? SIMD2(1919, 1079) : SIMD2(1919, 941)
 		let meter = LatencyMeter()
@@ -64,6 +70,7 @@ final class PSSession: StreamBackend, Identifiable {
 		guard let presenter = MetalPresenter(meter: meter) else { throw SessionError.noMetal }
 		self.presenter = presenter
 		presenter.apply(display)
+		presenter.streamFPS = settings.fps
 		decoder = VideoDecoder(codec: settings.codec, tenBit: settings.wantsTenBitDecode, meter: meter)
 
 		var info = ChiakiConnectInfo()
@@ -95,7 +102,8 @@ final class PSSession: StreamBackend, Identifiable {
 			throw ChiakiError(code: err)
 		}
 		chiaki_opus_decoder_init(opus, ChiakiLogger.shared.log)
-		input.motionEnabled = motion
+		input.configure(controls)
+		feedback.configure(controls)
 		chiaki_controller_state_set_idle(&controllerState)
 		chiaki_orientation_tracker_init(&orientation)
 		chiaki_accel_new_zero_set_inactive(&accelZero, false)
@@ -180,6 +188,8 @@ final class PSSession: StreamBackend, Identifiable {
 	}
 
 	func submitLoginPIN(_ pin: String) {
+		// After stop() the session's memory is gone
+		guard !stopped else { return }
 		let bytes = Array(pin.utf8)
 		_ = chiaki_session_set_login_pin(session, bytes, bytes.count)
 		state = .connecting
@@ -190,9 +200,18 @@ final class PSSession: StreamBackend, Identifiable {
 		input.tap(.home)
 	}
 
-	/// On-screen Create / Options buttons (the touch controller has neither).
+	/// The stream menu's Create / Options buttons, for pads that lack them.
 	func press(_ button: GamepadButtons) {
 		input.tap(button)
+	}
+
+	func setVolume(_ volume: Float) {
+		audio.setVolume(volume)
+	}
+
+	func refreshVideo() {
+		guard !stopped, state == .streaming else { return }
+		decoder.reset()
 	}
 
 	/// App lifecycle, main thread. Inactive: the console sees a neutral pad and nothing is drawn.
@@ -387,6 +406,7 @@ final class PSSession: StreamBackend, Identifiable {
 		s.inputMs = window.summaries[.input] ?? .init()
 		s.audioUnderruns = audioStats.underruns
 		s.audioDroppedMs = audioStats.droppedMs
+		s.audioBufferMs = audio.bufferMs
 		stats = s
 	}
 
@@ -438,9 +458,40 @@ final class PSSession: StreamBackend, Identifiable {
 		}
 	}
 
+	private static let log = Logger(subsystem: "SlimePlay", category: "session")
+	/// Room for a burst of several large frames. The kernel only uses what's waiting to be read.
+	static let receiveBufferBytes: Int32 = 2 << 20
+
+	/// libchiaki gives the stream's UDP socket a 100 KB receive buffer (the size of its protocol window), and one
+	/// large 1080p frame arrives as a burst of nearly that many bytes. On an iPad, 1080p lost packets in the
+	/// middle of frames (error correction failed and the picture froze until the next keyframe) while 720p on the
+	/// same network lost none. The likely cause is that buffer overflowing while the receive thread is a few
+	/// milliseconds behind (it also hands each frame to the decoder), but no before-and-after measurement has
+	/// confirmed it yet. A larger buffer only holds packets that haven't been read yet, so it adds no delay
+	/// either way; moonlight-common-c enlarges its sockets too. Called on libchiaki's session thread.
+	private func enlargeReceiveBuffer() {
+		let socket = session.pointee.stream_connection.takion.sock
+		guard socket >= 0 else { return }
+		func current() -> Int32 {
+			var value: Int32 = 0
+			var length = socklen_t(MemoryLayout<Int32>.size)
+			getsockopt(socket, SOL_SOCKET, SO_RCVBUF, &value, &length)
+			return value
+		}
+		let before = current()
+		guard before < Self.receiveBufferBytes else { return }
+		// Smaller steps in case the system's limit is lower than what's asked for
+		for size in [Self.receiveBufferBytes, 1 << 20, 512 << 10] {
+			var wanted = size
+			if setsockopt(socket, SOL_SOCKET, SO_RCVBUF, &wanted, socklen_t(MemoryLayout<Int32>.size)) == 0 { break }
+		}
+		Self.log.notice("stream socket receive buffer: \(before) → \(current()) bytes")
+	}
+
 	private func handle(_ event: ChiakiEvent) {
 		switch event.type {
 		case CHIAKI_EVENT_CONNECTED:
+			enlargeReceiveBuffer()
 			DispatchQueue.main.async {
 				guard !self.stopped else { return }
 				self.connected = true
@@ -450,7 +501,10 @@ final class PSSession: StreamBackend, Identifiable {
 			}
 		case CHIAKI_EVENT_LOGIN_PIN_REQUEST:
 			let incorrect = event.login_pin_request.pin_incorrect
-			DispatchQueue.main.async { self.state = .loginPIN(incorrect: incorrect) }
+			DispatchQueue.main.async {
+				guard !self.stopped else { return }
+				self.state = .loginPIN(incorrect: incorrect)
+			}
 		case CHIAKI_EVENT_RUMBLE:
 			feedback.rumble(low: Float(event.rumble.left) / 255, high: Float(event.rumble.right) / 255)
 		case CHIAKI_EVENT_TRIGGER_EFFECTS:
@@ -488,8 +542,12 @@ final class PSSession: StreamBackend, Identifiable {
 			let retryable = isError
 				&& quit.reason != CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE
 				&& quit.reason != CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_VERSION_MISMATCH
+			// The link went quiet, as opposed to the console ending the stream (rest mode, another device)
+			let dropped = quit.reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN
+				|| quit.reason == CHIAKI_QUIT_REASON_CTRL_UNKNOWN
 			DispatchQueue.main.async {
 				self.feedback.reset()
+				self.connectionLost = dropped && self.connected && !self.stopped
 				if retryable, !self.connected, !self.stopped, self.attempt < Self.attemptLimit,
 				   CACurrentMediaTime() - self.startedAt < Self.retryWindow, let onRetry = self.onRetry {
 					self.state = .reconnecting

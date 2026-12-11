@@ -27,10 +27,23 @@ final class ControllerFeedback {
 	private var hapticScale: Float = 1
 	/// The PS5's trigger effect intensity setting (0 = off … 1 = strong)
 	private var triggerScale: Float = 1
+	// The user's own preferences, on top of what the host asks for
+	private var userRumbleScale: Float = 1
+	private var triggersEnabled = true
+	private var lightEnabled = true
 	private var lastTriggerEffects: (leftMode: UInt8, left: [UInt8], rightMode: UInt8, right: [UInt8])?
 
 	/// The haptics stream sends a packet every 10 ms while there's something to feel.
 	static let hapticSilence: CFTimeInterval = 0.03
+
+	/// The user's feedback preferences. Any thread; call before the stream starts.
+	func configure(_ options: ControlOptions) {
+		queue.async { [self] in
+			userRumbleScale = min(max(options.rumbleScale, 0), 1)
+			triggersEnabled = options.adaptiveTriggers
+			lightEnabled = options.controllerLight
+		}
+	}
 
 	/// Main thread or any: rebinds to a new controller.
 	func attach(_ newController: GCController?) {
@@ -102,6 +115,7 @@ final class ControllerFeedback {
 
 	func setLight(red: Float, green: Float, blue: Float) {
 		queue.async { [self] in
+			guard lightEnabled else { return }
 			controller?.light?.color = GCColor(red: red, green: green, blue: blue)
 		}
 	}
@@ -147,8 +161,8 @@ final class ControllerFeedback {
 	// MARK: - Queue
 
 	private func applyRumble() {
-		let low = max(rumbleLow, hapticLeft) * hapticScale
-		let high = max(rumbleHigh, hapticRight) * hapticScale
+		let low = max(rumbleLow, hapticLeft) * hapticScale * userRumbleScale
+		let high = max(rumbleHigh, hapticRight) * hapticScale * userRumbleScale
 		switch motors.count {
 		case 2:
 			motors[0].set(intensity: low)
@@ -162,7 +176,7 @@ final class ControllerFeedback {
 
 	private func applyTriggers(_ leftMode: UInt8, _ left: [UInt8], _ rightMode: UInt8, _ right: [UInt8]) {
 		guard let pad = controller?.extendedGamepad as? GCDualSenseGamepad else { return }
-		if triggerScale <= 0 {
+		if triggerScale <= 0 || !triggersEnabled {
 			pad.leftTrigger.setModeOff()
 			pad.rightTrigger.setModeOff()
 			return

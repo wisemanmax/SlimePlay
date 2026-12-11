@@ -2,6 +2,7 @@ import Foundation
 import GameController
 import os
 import QuartzCore
+import simd
 
 /// Collects game controller, keyboard and on-screen input and publishes it the instant anything changes.
 ///
@@ -34,6 +35,10 @@ final class GamepadInput {
 	var keyboardAsGamepad = true
 	/// The PS button is captured by macOS (Game Center). Touchpad click + Options sends it instead.
 	var homeCombo: GamepadButtons = [.touchpadClick, .menu]
+	/// Stick travel ignored around the centre, 0…0.3 of the full range. Set before `start()`.
+	var stickDeadzone: Float = 0
+	/// A ↔ B and X ↔ Y, for pads laid out the Nintendo way. Set before `start()`.
+	var swapFaceButtons = false
 
 	private(set) var controller: GCController?
 	private var keyboard: GCKeyboard?
@@ -53,6 +58,13 @@ final class GamepadInput {
 	private static let log = Logger(subsystem: "SlimePlay", category: "input")
 
 	// MARK: - Lifecycle
+
+	/// The user's controller preferences. Call before `start()`.
+	func configure(_ options: ControlOptions) {
+		motionEnabled = options.motion
+		stickDeadzone = min(max(options.stickDeadzone, 0), 0.3)
+		swapFaceButtons = options.swapFaceButtons
+	}
 
 	func start() {
 		let center = NotificationCenter.default
@@ -146,6 +158,8 @@ final class GamepadInput {
 
 	private func publish(eventTime: TimeInterval) {
 		var state = padState
+		state.leftStick = applyDeadzone(state.leftStick)
+		state.rightStick = applyDeadzone(state.rightStick)
 		state.buttons = applyHomeCombo(padButtons)
 		state = state.merged(with: keyboardState()).merged(with: virtualState)
 		state.buttons.formUnion(tapped)
@@ -197,6 +211,15 @@ final class GamepadInput {
 		return raw.union(held)
 	}
 
+	/// Radial dead zone: nothing inside it, then the rest of the travel rescaled so movement still starts
+	/// from zero and reaches full deflection. (Each backend clamps the axes to its own range.)
+	private func applyDeadzone(_ stick: SIMD2<Float>) -> SIMD2<Float> {
+		guard stickDeadzone > 0 else { return stick }
+		let length = simd_length(stick)
+		guard length > stickDeadzone else { return SIMD2(0, 0) }
+		return stick / length * ((length - stickDeadzone) / (1 - stickDeadzone))
+	}
+
 	private func applyHomeCombo(_ buttons: GamepadButtons) -> GamepadButtons {
 		guard !homeCombo.isEmpty, buttons.isSuperset(of: homeCombo) else { return buttons }
 		return buttons.subtracting(homeCombo).union(.home)
@@ -239,6 +262,7 @@ final class GamepadInput {
 		guard let newController, let pad = newController.extendedGamepad else { return }
 		newController.handlerQueue = queue
 		Self.log.notice("controller: \(newController.vendorName ?? "?", privacy: .public) (\(newController.productCategory, privacy: .public))")
+		SessionLog.current?.event("controller", "\(newController.vendorName ?? "?") (\(newController.productCategory))")
 
 		// Let the PS / Create buttons reach the console instead of the system (restored in detachHandlers)
 		for element in systemGestureButtons(newController, pad) {
@@ -250,8 +274,10 @@ final class GamepadInput {
 	}
 
 	private func bindings(_ pad: GCExtendedGamepad) -> [(GCControllerButtonInput?, GamepadButtons)] {
+		let swap = swapFaceButtons
 		var list: [(GCControllerButtonInput?, GamepadButtons)] = [
-			(pad.buttonA, .south), (pad.buttonB, .east), (pad.buttonX, .west), (pad.buttonY, .north),
+			(pad.buttonA, swap ? .east : .south), (pad.buttonB, swap ? .south : .east),
+			(pad.buttonX, swap ? .north : .west), (pad.buttonY, swap ? .west : .north),
 			(pad.dpad.up, .dpadUp), (pad.dpad.down, .dpadDown), (pad.dpad.left, .dpadLeft), (pad.dpad.right, .dpadRight),
 			(pad.leftShoulder, .leftShoulder), (pad.rightShoulder, .rightShoulder),
 			(pad.leftThumbstickButton, .leftStick), (pad.rightThumbstickButton, .rightStick),

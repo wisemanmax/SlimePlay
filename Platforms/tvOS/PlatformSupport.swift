@@ -45,6 +45,10 @@ struct MetalLayerView: UIViewControllerRepresentable {
 	var interactive = false
 	/// Touch-as-mouse is iPhone/iPad only.
 	var pointer: PointerInput?
+	/// The on-screen keyboard is iPhone/iPad only.
+	var typing: PointerInput?
+	/// The on-screen keyboard is iPhone/iPad only.
+	var keyboard = Binding.constant(false)
 
 	func makeUIViewController(context: Context) -> MetalHostController { MetalHostController(presenter: presenter) }
 	func updateUIViewController(_ controller: MetalHostController, context: Context) {
@@ -91,10 +95,14 @@ enum PlatformSupport {
 	static var screenPixelSize: CGSize { screen?.nativeBounds.size ?? CGSize(width: 1920, height: 1080) }
 
 	static var maxRefreshRate: Int { screen?.maximumFramesPerSecond ?? 60 }
+
+	/// Only matters on iPhone and iPad, which have an on-screen keyboard to fall back on.
+	static var hasHardwareKeyboard: Bool { true }
 }
 
-/// There's no on-screen controller on tvOS (GCVirtualController is iOS-only).
+/// There's no on-screen controller on tvOS.
 final class TouchControls {
+	let isVisible = false
 	func start(enabled: Bool) {}
 	func stop() {}
 }

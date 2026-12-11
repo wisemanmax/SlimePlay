@@ -29,6 +29,11 @@ int slime_sha256(const uint8_t *data, size_t length, uint8_t out[32]);
 /// AES-128-ECB without padding (length must be a multiple of 16), as the pairing handshake uses it.
 int slime_aes128_ecb(const uint8_t key[16], const uint8_t *in, size_t length, uint8_t *out, int encrypt);
 
+/// 1 if the PEM certificate is signed by its own key, as every GameStream host's is. Pairing checks this: the
+/// handshake's proof covers only the certificate's signature bytes, so without it a certificate could be swapped
+/// for one with another key and the same signature.
+int slime_cert_is_self_signed(const char *cert_pem);
+
 /// The raw signature bytes of a PEM certificate (part of the pairing challenge hashes).
 int slime_cert_signature(const char *cert_pem, uint8_t **signature, size_t *signature_length);
 
@@ -65,6 +70,9 @@ void slime_ml_set_log(SlimeLogFunction function);
 void slime_ml_log(const char *format, ...);
 /// Sets callbacks->logMessage to slime_ml_log.
 void slime_ml_install_log(PCONNECTION_LISTENER_CALLBACKS callbacks);
+
+/// What the running stream encrypts, as agreed with the host: 1 control and input, 2 video, 4 audio (added up).
+int slime_ml_encryption(void);
 
 typedef void (*SlimeAudioFormatFunction)(int channels, int sample_rate, void *user);
 typedef void (*SlimePcmFunction)(const int16_t *pcm, int frames, void *user);

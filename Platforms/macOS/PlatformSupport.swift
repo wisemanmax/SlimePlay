@@ -64,6 +64,10 @@ struct MetalLayerView: NSViewRepresentable {
 	var interactive = false
 	/// Touch-as-mouse is iPhone/iPad only; the Mac's own mouse is read through GameController.
 	var pointer: PointerInput?
+	/// The on-screen keyboard is iPhone/iPad only.
+	var typing: PointerInput?
+	/// The on-screen keyboard is iPhone/iPad only.
+	var keyboard = Binding.constant(false)
 
 	func makeNSView(context: Context) -> MetalHostView { MetalHostView(presenter: presenter) }
 	func updateNSView(_ view: MetalHostView, context: Context) {}
@@ -133,9 +137,13 @@ extension PlatformSupport {
 	}
 
 	static var maxRefreshRate: Int { NSScreen.main?.maximumFramesPerSecond ?? 60 }
+
+	/// Only matters on iPhone and iPad, which have an on-screen keyboard to fall back on.
+	static var hasHardwareKeyboard: Bool { true }
 }
 
 final class TouchControls {
+	let isVisible = false
 	func start(enabled: Bool) {}
 	func stop() {}
 }

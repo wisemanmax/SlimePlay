@@ -10,6 +10,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -21,6 +22,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static void set_error(char *error, size_t error_length, const char *format, ...) {
@@ -136,22 +138,41 @@ static long conn_read(Connection *c, char *buffer, size_t length) {
 }
 
 /// Decodes a chunked body in place; returns the decoded length or -1.
+/// The sizes come from the host, which before pairing is anyone on the network: every one is checked against
+/// what was actually received before anything is moved.
 static long dechunk(char *body, size_t length) {
 	size_t in = 0, out = 0;
 	while (in < length) {
 		char *end = NULL;
+		errno = 0;
 		unsigned long size = strtoul(body + in, &end, 16);
 		char *line_end = strstr(body + in, "\r\n");
-		if (!end || !line_end) return -1;
+		if (!isxdigit((unsigned char)body[in]) || !end || errno == ERANGE || !line_end) return -1;
 		in = (size_t)(line_end - body) + 2;
 		if (size == 0) break;
-		if (in + size > length) return -1;
+		if (in > length || size > length - in) return -1;
 		memmove(body + out, body + in, size);
 		out += size;
-		in += size + 2;
+		in += size;
+		// Each chunk ends with CRLF (the last may be cut short by a host that closes early)
+		if (in + 2 <= length) {
+			if (body[in] != '\r' || body[in + 1] != '\n') return -1;
+			in += 2;
+		} else {
+			break;
+		}
 	}
 	return (long)out;
 }
+
+static long long now_ms(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/// Replies are small XML (the app list is the largest); a host that sends more than this is not a host.
+#define MAX_REPLY_BYTES (8 * 1024 * 1024)
 
 int slime_http_get(const char *host, int port, const char *path_and_query, int use_tls,
                    const char *client_cert_pem, const char *client_key_pem, const char *pinned_server_cert_pem,
@@ -163,6 +184,18 @@ int slime_http_get(const char *host, int port, const char *path_and_query, int u
 	EVP_PKEY *client_key = NULL;
 	char *raw = NULL;
 	int result = -1;
+	// The socket's own timeout is per read, so a host that drips a byte at a time could hold this forever
+	long long deadline = now_ms() + timeout_ms + 15000;
+
+	if (port < 1 || port > 65535) {
+		set_error(error, error_length, "%s gave a port that can't be used", host);
+		goto done;
+	}
+	// A secure request that doesn't say which certificate to expect would talk to anyone
+	if (use_tls && (!pinned_server_cert_pem || !pinned_server_cert_pem[0])) {
+		set_error(error, error_length, "This PC isn't paired yet");
+		goto done;
+	}
 
 	c.fd = connect_tcp(host, port, timeout_ms, error, error_length);
 	if (c.fd < 0) goto done;
@@ -190,19 +223,20 @@ int slime_http_get(const char *host, int port, const char *path_and_query, int u
 			}
 		}
 		c.ssl = SSL_new(ctx);
-		SSL_set_fd(c.ssl, c.fd);
+		if (!c.ssl || SSL_set_fd(c.ssl, c.fd) != 1) {
+			set_error(error, error_length, "TLS setup failed");
+			goto done;
+		}
 		if (SSL_connect(c.ssl) != 1) {
 			unsigned long e = ERR_get_error();
 			set_error(error, error_length, "Secure connection to %s failed (%s)", host, e ? ERR_reason_error_string(e) : "handshake");
 			goto done;
 		}
 		peer = SSL_get1_peer_certificate(c.ssl);
-		if (pinned_server_cert_pem) {
-			pinned = pem_to_cert(pinned_server_cert_pem);
-			if (!peer || !pinned || X509_cmp(peer, pinned) != 0) {
-				set_error(error, error_length, "The PC's certificate changed. Pair it again.");
-				goto done;
-			}
+		pinned = pem_to_cert(pinned_server_cert_pem);
+		if (!peer || !pinned || X509_cmp(peer, pinned) != 0) {
+			set_error(error, error_length, "The PC's certificate changed. Pair it again.");
+			goto done;
 		}
 		if (peer) response->peer_cert_pem = cert_to_pem(peer);
 	}
@@ -221,7 +255,10 @@ int slime_http_get(const char *host, int port, const char *path_and_query, int u
 	if (!raw) goto done;
 	for (;;) {
 		if (length == capacity) {
-			if (capacity > 64 * 1024 * 1024) break;
+			if (capacity >= MAX_REPLY_BYTES) {
+				set_error(error, error_length, "The reply from %s was too large", host);
+				goto done;
+			}
 			capacity *= 2;
 			char *bigger = realloc(raw, capacity + 1);
 			if (!bigger) goto done;
@@ -237,6 +274,10 @@ int slime_http_get(const char *host, int port, const char *path_and_query, int u
 			break;
 		}
 		length += (size_t)n;
+		if (now_ms() > deadline) {
+			set_error(error, error_length, "%s took too long to reply", host);
+			goto done;
+		}
 	}
 	raw[length] = 0;
 

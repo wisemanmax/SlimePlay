@@ -4,11 +4,24 @@ import Foundation
 /// What we ask the PS5 to send. PS5 Remote Play tops out at 1080p60; 4K comes from on-device upscaling.
 struct PSStreamSettings: Codable, Equatable {
 	enum Resolution: String, Codable, CaseIterable, Identifiable {
-		case p720, p1080
+		/// The two small sizes are for slow or metered connections away from home.
+		case p360, p540, p720, p1080
 		var id: Self { self }
-		var label: String { self == .p720 ? "720p" : "1080p" }
+		var label: String {
+			switch self {
+			case .p360: "360p"
+			case .p540: "540p"
+			case .p720: "720p"
+			case .p1080: "1080p"
+			}
+		}
 		var preset: ChiakiVideoResolutionPreset {
-			self == .p720 ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : CHIAKI_VIDEO_RESOLUTION_PRESET_1080p
+			switch self {
+			case .p360: CHIAKI_VIDEO_RESOLUTION_PRESET_360p
+			case .p540: CHIAKI_VIDEO_RESOLUTION_PRESET_540p
+			case .p720: CHIAKI_VIDEO_RESOLUTION_PRESET_720p
+			case .p1080: CHIAKI_VIDEO_RESOLUTION_PRESET_1080p
+			}
 		}
 	}
 
@@ -17,10 +30,10 @@ struct PSStreamSettings: Codable, Equatable {
 	var codec: VideoCodec = .hevc
 	/// HEVC only: ask for HDR10 when the game outputs HDR.
 	var hdr = true
-	/// kbps; 0 = libchiaki's default for the resolution (15 Mbps at 1080p).
+	/// kbps; 0 = libchiaki's default for the resolution (15 Mbps at 1080p, 2 Mbps at 360p).
 	var bitrateKbps = 0
 
-	static let bitrateChoices = [0, 10_000, 20_000, 30_000, 40_000]
+	static let bitrateChoices = [0, 2_000, 5_000, 10_000, 15_000, 20_000, 30_000, 40_000]
 
 	var videoProfile: ChiakiConnectVideoProfile {
 		var profile = ChiakiConnectVideoProfile()

@@ -64,7 +64,8 @@ struct NvHTTP {
 			appVersion: version,
 			gfeVersion: xml["GfeVersion"],
 			uniqueID: uniqueID,
-			httpsPort: xml["HttpsPort"].flatMap(Int.init) ?? NvHTTP.defaultHTTPSPort,
+			// From a reply nothing has vouched for yet: only a real port number is taken
+			httpsPort: xml["HttpsPort"].flatMap(Int.init).flatMap { (1...65535).contains($0) ? $0 : nil } ?? NvHTTP.defaultHTTPSPort,
 			mac: xml["mac"].flatMap { $0 == "00:00:00:00:00:00" ? nil : $0 },
 			paired: xml["PairStatus"] == "1",
 			currentGame: xml["currentgame"].flatMap(Int.init) ?? 0,
@@ -167,8 +168,8 @@ struct NvHTTP {
 			DispatchQueue.global(qos: .userInitiated).async {
 				var response = SlimeHttpResponse()
 				var error = [CChar](repeating: 0, count: 256)
-				let rc = slime_http_get(host, Int32(port), path, tls ? 1 : 0, identity?.certPEM, identity?.keyPEM, pinned,
-				                        Int32(timeout * 1000), &response, &error, error.count)
+				let rc = slime_http_get(host, Int32(clamping: port), path, tls ? 1 : 0, identity?.certPEM, identity?.keyPEM, pinned,
+				                        Int32(clamping: Int(timeout * 1000)), &response, &error, error.count)
 				defer { slime_http_response_free(&response) }
 				guard rc == 0 else {
 					continuation.resume(throwing: NvError.network(String(cString: error)))

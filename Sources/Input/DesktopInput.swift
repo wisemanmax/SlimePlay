@@ -25,6 +25,8 @@ final class DesktopInput {
 	var onScroll: ((Int16) -> Void)?
 
 	let queue = DispatchQueue(label: "SlimePlay.desktopInput", qos: .userInteractive)
+	/// Flip the scroll direction. Set before `start()`.
+	var invertScroll = false
 
 	private var keyboard: GCKeyboard?
 	private var mouse: GCMouse?
@@ -161,7 +163,7 @@ final class DesktopInput {
 		input.scroll.valueChangedHandler = { [weak self] _, _, y in
 			guard let self, !inactive else { return }
 			// One unit of GameController scroll ≈ one notch (120 in Windows high-resolution units)
-			scrollRemainder += y * 120
+			scrollRemainder += (invertScroll ? -y : y) * 120
 			let whole = scrollRemainder.rounded(.towardZero)
 			guard whole != 0 else { return }
 			scrollRemainder -= whole
@@ -199,17 +201,25 @@ final class DesktopInput {
 	}()
 }
 
-/// Touch-as-mouse for PC streams on iPad and iPhone, fed by the stream view's gestures.
+/// Touch-as-mouse and the on-screen keyboard for PC streams on iPad and iPhone, fed by the stream view.
 /// Main thread in, forwarded to the backend.
 final class PointerInput {
 	var onMove: ((Int16, Int16) -> Void)?
 	var onButton: ((DesktopInput.MouseButton, Bool) -> Void)?
 	var onScroll: ((Int16) -> Void)?
+	/// Typed text (on-screen keyboard), as the characters themselves rather than key presses.
+	var onText: ((String) -> Void)?
+	/// A key the on-screen keyboard can't send as text (Return, Backspace...): Windows virtual-key code, down or up.
+	var onKey: ((UInt16, Bool) -> Void)?
+	/// Host pixels per point of finger travel.
+	var speed: Float = 1.6
+	var invertScroll = false
 
 	private var remainder = SIMD2<Float>(0, 0)
 
+	/// dx, dy: finger travel in points.
 	func move(dx: Float, dy: Float) {
-		remainder += SIMD2(dx, dy)
+		remainder += SIMD2(dx, dy) * speed
 		let whole = SIMD2(remainder.x.rounded(.towardZero), remainder.y.rounded(.towardZero))
 		guard whole.x != 0 || whole.y != 0 else { return }
 		remainder -= whole
@@ -222,6 +232,17 @@ final class PointerInput {
 	}
 
 	func scroll(_ amount: Float) {
-		onScroll?(Int16(clamping: Int(amount)))
+		onScroll?(Int16(clamping: Int(invertScroll ? -amount : amount)))
+	}
+
+	func type(_ text: String) {
+		guard !text.isEmpty else { return }
+		onText?(text)
+	}
+
+	/// Presses and releases one key.
+	func tapKey(_ virtualKey: UInt16) {
+		onKey?(virtualKey, true)
+		DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in self?.onKey?(virtualKey, false) }
 	}
 }

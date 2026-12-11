@@ -89,7 +89,7 @@ enum PSNAccount {
 	}
 
 	private static func json(_ request: URLRequest) async throws -> [String: Any] {
-		let (data, response) = try await URLSession.shared.data(for: request)
+		let (data, response) = try await URLSession.account.data(for: request)
 		if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
 			throw LookupError.server(http.statusCode)
 		}
