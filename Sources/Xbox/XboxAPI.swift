@@ -38,7 +38,7 @@ enum XboxWebAPI {
 		request.setValue("application/json", forHTTPHeaderField: "Accept")
 		request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 		if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
-		let (data, response) = try await URLSession.shared.data(for: request)
+		let (data, response) = try await URLSession.account.data(for: request)
 		let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 		guard (200..<300).contains(status) else { throw XboxAuth.AuthError.server("Xbox Live returned an error (\(status)).") }
 		return data
@@ -121,7 +121,7 @@ struct XboxStreamAPI {
 		request.setValue("XboxComBrowser", forHTTPHeaderField: "X-Gssv-Client")
 		request.setValue(deviceInfo, forHTTPHeaderField: "X-MS-Device-Info")
 		if let body { request.httpBody = try JSONSerialization.data(withJSONObject: body) }
-		let (data, response) = try await URLSession.shared.data(for: request)
+		let (data, response) = try await URLSession.account.data(for: request)
 		return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
 	}
 

@@ -44,6 +44,12 @@ enum PCPairing {
 		      let serverCert = String(data: certData, encoding: .utf8), !serverCert.isEmpty else {
 			throw NvHTTP.NvError.pairingFailed("The PC didn't accept the pairing request. If another device is pairing with it, wait and try again.")
 		}
+		// The proof in step 3 covers this certificate's signature bytes, not its key. Requiring the certificate to be
+		// signed by its own key (every host's is) closes the gap: someone in the middle can no longer hand over
+		// their own key under the real PC's signature and end up as the PC this device trusts.
+		guard slime_cert_is_self_signed(serverCert) == 1 else {
+			throw NvHTTP.NvError.pairingFailed("The PC's certificate doesn't check out. Pairing was stopped for safety. If this keeps happening, something on the network may be interfering.")
+		}
 		http.serverCertPEM = serverCert
 
 		// 2. Our challenge, encrypted with the PIN-derived key

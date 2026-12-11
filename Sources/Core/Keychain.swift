@@ -2,6 +2,19 @@ import Foundation
 import os
 import Security
 
+extension URLSession {
+	/// For sign-in and account requests (Sony, Microsoft, Xbox). Unlike `shared`, it keeps nothing on disk: no
+	/// cached replies (Sony's account lookup carries its token in the URL) and no cookies.
+	static let account: URLSession = {
+		let configuration = URLSessionConfiguration.ephemeral
+		configuration.urlCache = nil
+		configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+		configuration.httpCookieStorage = nil
+		configuration.httpShouldSetCookies = false
+		return URLSession(configuration: configuration)
+	}()
+}
+
 /// Console pairing keys are credentials, so they live in the Keychain.
 /// Items are synchronizable, so pairing once on one device works on your iPhone, iPad, Apple TV and Mac
 /// (needs iCloud Keychain turned on). Registration is not tied to a device: the request carries no device ID.
@@ -19,7 +32,8 @@ enum Keychain {
 
 		var add = syncedQuery(account, service)
 		add[kSecValueData as String] = data
-		add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+		// SlimePlay only streams in the foreground, so nothing needs these while the device is locked
+		add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
 		let status = SecItemAdd(add as CFDictionary, nil)
 		guard status != errSecSuccess else { return true }
 
@@ -27,6 +41,7 @@ enum Keychain {
 		log.error("iCloud Keychain save failed (\(status)); saving on this device only")
 		var local = localQuery(account, service)
 		local[kSecValueData as String] = data
+		local[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlocked
 		SecItemAdd(local as CFDictionary, nil)
 		return false
 	}

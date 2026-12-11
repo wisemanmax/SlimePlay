@@ -1,4 +1,5 @@
 import ChiakiCore
+import CoreGraphics
 import Foundation
 import Observation
 
@@ -117,9 +118,15 @@ final class ConsoleStore {
 	}
 }
 
+/// The app's top-level tabs (iPhone, iPad and Apple TV; the Mac has a Settings window instead).
+enum AppTab: Hashable {
+	case play, settings
+}
+
 /// App-level navigation that menu commands (Mac, iPad keyboard) can drive.
 @Observable
 final class AppRouter {
+	var tab = AppTab.play
 	var showPair = false
 	var showAddPC = false
 	var showXboxSignIn = false
@@ -139,23 +146,119 @@ final class AppSettings {
 	var pc: PCStreamSettings { didSet { store(pc, "pcStream") } }
 	/// Xbox remote-play stream settings
 	var xbox: XboxStreamSettings { didSet { store(xbox, "xboxStream") } }
+
+	// Picture
 	/// MetalFX upscaling to the screen's native resolution (4K on an Apple TV 4K).
 	var upscaling: Bool { didSet { defaults.set(upscaling, forKey: "upscaling") } }
 	var allowHDR: Bool { didSet { defaults.set(allowHDR, forKey: "allowHDR") } }
 	/// Mac only: lowest latency, may tear.
 	var vsyncOff: Bool { didSet { defaults.set(vsyncOff, forKey: "vsyncOff") } }
+	var scaling: PictureScaling { didSet { defaults.set(scaling.rawValue, forKey: "scaling") } }
+	var sharpening: Sharpening { didSet { defaults.set(sharpening.rawValue, forKey: "sharpening") } }
+
+	// Sound
+	/// Stream volume, 0…1 (on top of the device's own volume).
+	var volume: Double { didSet { defaults.set(volume, forKey: "volume") } }
+	var audioBuffer: AudioBufferSize { didSet { defaults.set(audioBuffer.rawValue, forKey: "audioBuffer") } }
+
+	// Stats overlay
 	var showHUD: Bool { didSet { defaults.set(showHUD, forKey: "showHUD") } }
+	var statsStyle: StatsStyle { didSet { defaults.set(statsStyle.rawValue, forKey: "statsStyle") } }
+	var statsPosition: StatsPosition { didSet { defaults.set(statsPosition.rawValue, forKey: "statsPosition") } }
+
+	// Controls
 	/// Experimental: controller gyro/accelerometer to the PS5.
 	var motion: Bool { didSet { defaults.set(motion, forKey: "motion") } }
 	/// iPhone/iPad: on-screen controls when no controller is connected.
 	var touchControls: Bool { didSet { defaults.set(touchControls, forKey: "touchControls") } }
+	/// Where the on-screen controller's controls sit, as the user arranged them.
+	var touchLayout: TouchLayout { didSet { defaults.set(try? JSONEncoder().encode(touchLayout), forKey: "touchLayout") } }
+	var rumble: RumbleStrength { didSet { defaults.set(rumble.rawValue, forKey: "rumble") } }
+	var adaptiveTriggers: Bool { didSet { defaults.set(adaptiveTriggers, forKey: "adaptiveTriggers") } }
+	var controllerLight: Bool { didSet { defaults.set(controllerLight, forKey: "controllerLight") } }
+	/// Percent of stick travel ignored around the centre (0, 5, 10, 15 or 20).
+	var stickDeadzone: Int { didSet { defaults.set(stickDeadzone, forKey: "stickDeadzone") } }
+	var swapFaceButtons: Bool { didSet { defaults.set(swapFaceButtons, forKey: "swapFaceButtons") } }
+	/// PC streams
+	var invertScroll: Bool { didSet { defaults.set(invertScroll, forKey: "invertScroll") } }
+	/// PC streams on iPhone/iPad, where touch is a trackpad: 0.5 (slow) … 2 (fast), 1 = normal.
+	var pointerSpeed: Double { didSet { defaults.set(pointerSpeed, forKey: "pointerSpeed") } }
+	/// PC streams on iPhone/iPad: what touch does (the stream screen switches it too).
+	var pcTouchMode: PCTouchMode { didSet { defaults.set(pcTouchMode.rawValue, forKey: "pcTouchMode") } }
+	/// iPhone/iPad: the row of shortcut buttons at the top of the stream.
+	var quickBar: Bool { didSet { defaults.set(quickBar, forKey: "quickBar") } }
+
+	// Connection
+	/// Start the stream again by itself when the connection drops mid-game.
+	var autoReconnect: Bool { didSet { defaults.set(autoReconnect, forKey: "autoReconnect") } }
+	/// Keep a record of each stream on this device (Settings › Diagnostics).
+	var sessionLogs: Bool { didSet { defaults.set(sessionLogs, forKey: SessionLog.enabledKey) } }
+
+	// Appearance: the Home Screen name and icon the user wants. iOS only takes those from the build, so
+	// they're applied by scripts/apply-appearance.sh on the Mac, which reads them from the device.
+	/// The name wanted under the icon. Empty: SlimePlay.
+	var appName: String { didSet { defaults.set(appName, forKey: "appName") } }
+	/// The picture wanted as the icon. nil: SlimePlay's own.
+	private(set) var customIcon: CGImage?
+	/// Identifies the saved picture file, to compare with the one the app was built from. Empty: no picture.
+	private(set) var customIconTag = ""
+
+	static let standardName = "SlimePlay"
+	/// The name and icon this build was made with, which is what the Home Screen shows.
+	static let builtName: String = {
+		let info = Bundle.main.infoDictionary
+		return info?["CFBundleDisplayName"] as? String ?? info?["CFBundleName"] as? String ?? standardName
+	}()
+	static let builtIconTag = Bundle.main.object(forInfoDictionaryKey: "SlimePlayIconTag") as? String ?? ""
+
+	var wantedName: String {
+		let name = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+		return name.isEmpty ? Self.standardName : name
+	}
+
+	/// True when the Home Screen already shows the name and icon chosen here.
+	var appearanceApplied: Bool {
+		wantedName == Self.builtName && customIconTag == Self.builtIconTag
+	}
+
+	/// Chooses a picture (any common image format) for the icon. false if the data isn't a picture or
+	/// couldn't be saved.
+	@discardableResult
+	func setCustomIcon(from data: Data) -> Bool {
+		guard let image = CustomIcon.normalized(data), CustomIcon.save(image) else { return false }
+		customIcon = image
+		customIconTag = CustomIcon.tag()
+		return true
+	}
+
+	func removeCustomIcon() {
+		CustomIcon.remove()
+		customIcon = nil
+		customIconTag = ""
+	}
+
+	static let deadzoneChoices = [0, 5, 10, 15, 20]
+	static let pointerSpeedChoices: [(label: String, value: Double)] = [("Slow", 0.6), ("Normal", 1), ("Fast", 1.5), ("Very Fast", 2)]
 
 	@ObservationIgnored private let defaults = UserDefaults.standard
 
+	private static let registered: [String: Any] = [
+		"upscaling": true, "allowHDR": true, "vsyncOff": false, "showHUD": true, "motion": false, "touchControls": true,
+		"volume": 1.0, "adaptiveTriggers": true, "controllerLight": true, "stickDeadzone": 0, "swapFaceButtons": false,
+		"invertScroll": false, "pointerSpeed": 1.0, "autoReconnect": true, "quickBar": true, SessionLog.enabledKey: true,
+	]
+	/// Every key `resetToDefaults` clears. The PSN account ID isn't a preference, so it stays.
+	private static let preferenceKeys = Array(registered.keys) + [
+		"psStream", "pcStream", "xboxStream", "scaling", "sharpening", "audioBuffer", "statsStyle", "statsPosition",
+		"touchLayout", "rumble", "appName", "pcTouchMode",
+	]
+
 	init() {
 		let d = UserDefaults.standard
-		d.register(defaults: ["upscaling": true, "allowHDR": true, "vsyncOff": false,
-		                      "showHUD": true, "motion": false, "touchControls": true])
+		d.register(defaults: Self.registered)
+		func choice<T: RawRepresentable>(_ key: String, _ fallback: T) -> T where T.RawValue == String {
+			d.string(forKey: key).flatMap(T.init(rawValue:)) ?? fallback
+		}
 		accountID = d.string(forKey: "psnAccountID") ?? ""
 		stream = d.data(forKey: "psStream").flatMap { try? JSONDecoder().decode(PSStreamSettings.self, from: $0) }
 			?? PSStreamSettings()
@@ -166,13 +269,81 @@ final class AppSettings {
 		upscaling = d.bool(forKey: "upscaling")
 		allowHDR = d.bool(forKey: "allowHDR")
 		vsyncOff = d.bool(forKey: "vsyncOff")
+		scaling = choice("scaling", .fit)
+		sharpening = choice("sharpening", .off)
+		volume = min(max(d.double(forKey: "volume"), 0), 1)
+		audioBuffer = choice("audioBuffer", .low)
 		showHUD = d.bool(forKey: "showHUD")
+		statsStyle = choice("statsStyle", .detailed)
+		statsPosition = choice("statsPosition", .topLeading)
 		motion = d.bool(forKey: "motion")
 		touchControls = d.bool(forKey: "touchControls")
+		touchLayout = d.data(forKey: "touchLayout").flatMap { try? JSONDecoder().decode(TouchLayout.self, from: $0) }
+			?? TouchLayout()
+		rumble = choice("rumble", .full)
+		adaptiveTriggers = d.bool(forKey: "adaptiveTriggers")
+		controllerLight = d.bool(forKey: "controllerLight")
+		stickDeadzone = min(max(d.integer(forKey: "stickDeadzone"), 0), 30)
+		swapFaceButtons = d.bool(forKey: "swapFaceButtons")
+		invertScroll = d.bool(forKey: "invertScroll")
+		pointerSpeed = min(max(d.double(forKey: "pointerSpeed"), 0.25), 4)
+		autoReconnect = d.bool(forKey: "autoReconnect")
+		pcTouchMode = choice("pcTouchMode", .trackpad)
+		quickBar = d.bool(forKey: "quickBar")
+		sessionLogs = d.bool(forKey: SessionLog.enabledKey)
+		appName = d.string(forKey: "appName") ?? ""
+		customIcon = CustomIcon.load()
+		customIconTag = customIcon == nil ? "" : CustomIcon.tag()
+	}
+
+	/// Puts every preference back to how a fresh install has it. Paired consoles and sign-ins are untouched.
+	func resetToDefaults() {
+		Self.preferenceKeys.forEach(defaults.removeObject(forKey:))
+		removeCustomIcon()
+		let fresh = AppSettings()
+		appName = fresh.appName
+		stream = fresh.stream
+		pc = fresh.pc
+		xbox = fresh.xbox
+		upscaling = fresh.upscaling
+		allowHDR = fresh.allowHDR
+		vsyncOff = fresh.vsyncOff
+		scaling = fresh.scaling
+		sharpening = fresh.sharpening
+		volume = fresh.volume
+		audioBuffer = fresh.audioBuffer
+		showHUD = fresh.showHUD
+		statsStyle = fresh.statsStyle
+		statsPosition = fresh.statsPosition
+		motion = fresh.motion
+		touchControls = fresh.touchControls
+		touchLayout = fresh.touchLayout
+		rumble = fresh.rumble
+		adaptiveTriggers = fresh.adaptiveTriggers
+		controllerLight = fresh.controllerLight
+		stickDeadzone = fresh.stickDeadzone
+		swapFaceButtons = fresh.swapFaceButtons
+		invertScroll = fresh.invertScroll
+		pointerSpeed = fresh.pointerSpeed
+		autoReconnect = fresh.autoReconnect
+		pcTouchMode = fresh.pcTouchMode
+		quickBar = fresh.quickBar
+		sessionLogs = fresh.sessionLogs
 	}
 
 	var displayOptions: MetalPresenter.Options {
-		MetalPresenter.Options(upscaling: upscaling, allowHDR: allowHDR, vsyncOff: vsyncOff, streamFPS: stream.fps)
+		MetalPresenter.Options(upscaling: upscaling, allowHDR: allowHDR, vsyncOff: vsyncOff,
+		                       scaling: scaling, sharpness: sharpening.amount)
+	}
+
+	var audioOptions: AudioPlayer.Options {
+		AudioPlayer.Options(volume: Float(volume), buffer: audioBuffer)
+	}
+
+	var controlOptions: ControlOptions {
+		ControlOptions(motion: motion, stickDeadzone: Float(stickDeadzone) / 100, swapFaceButtons: swapFaceButtons,
+		               rumbleScale: rumble.scale, adaptiveTriggers: adaptiveTriggers, controllerLight: controllerLight,
+		               invertScroll: invertScroll, pointerSpeed: Float(1.6 * pointerSpeed))
 	}
 
 	/// What to ask a console for. HDR only when it's wanted, HDR output is on and this screen can show it

@@ -1,5 +1,12 @@
 // Shared build settings. Your signing details go in Local.xcconfig (ignored by git).
 BUNDLE_ID_PREFIX = com.example
 DEVELOPMENT_TEAM =
+// The name and icon on the Home Screen, in the Dock and on Apple TV. To use your own, run
+// scripts/apply-appearance.sh: it writes Appearance.xcconfig (ignored by git) to override these.
+APP_DISPLAY_NAME = SlimePlay
+APP_ICON = AppIcon
+APP_ICON_TV = App Icon & Top Shelf Image
+APP_ICON_TAG =
 
+#include? "Appearance.xcconfig"
 #include? "Local.xcconfig"

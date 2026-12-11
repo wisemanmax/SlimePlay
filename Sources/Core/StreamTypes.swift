@@ -1,6 +1,6 @@
 import Foundation
 
-/// Connection lifecycle shared by every backend (PlayStation now; PC/Moonlight and Xbox later).
+/// Connection lifecycle shared by every backend (PlayStation, PC and Xbox).
 enum StreamState: Equatable {
 	case connecting
 	/// The first connection failed early (often right after waking the console); trying again.
@@ -46,6 +46,23 @@ protocol StreamBackend: AnyObject {
 	func setInputActive(_ active: Bool)
 	/// While the stream menu is open the host sees a neutral pad (and no keyboard or mouse).
 	func setMenuOpen(_ open: Bool)
+	/// Stream volume, 0…1, on top of the device's own. Takes effect straight away. Main thread.
+	func setVolume(_ volume: Float)
+	/// Clears a broken or frozen picture: rebuilds the decoder and asks the host for a fresh keyframe.
+	func refreshVideo()
+	/// True once the stream has ended because the connection dropped (rather than the host or the user
+	/// ending it), so starting it again is worth trying.
+	var connectionLost: Bool { get }
+	/// The pad has a touchpad the host uses (PlayStation), so the stream menu offers a touchpad click.
+	var hasTouchpad: Bool { get }
+	/// Key combinations the stream menu offers (PC streams).
+	var shortcuts: [HostShortcut] { get }
+	func send(_ shortcut: HostShortcut)
+	/// The controller can stand in for a mouse (PC streams), from the stream menu or by holding View + Menu.
+	var supportsControllerMouse: Bool { get }
+	/// The controller is driving the host's mouse rather than a gamepad.
+	var controllerMouse: Bool { get }
+	func setControllerMouse(_ on: Bool)
 }
 
 struct HostAction {
@@ -58,6 +75,13 @@ extension StreamBackend {
 	var hostAction: HostAction? { nil }
 	var pointer: PointerInput? { nil }
 	var usesXboxButtonNames: Bool { false }
+	var connectionLost: Bool { false }
+	var hasTouchpad: Bool { false }
+	var shortcuts: [HostShortcut] { [] }
+	func send(_ shortcut: HostShortcut) {}
+	var supportsControllerMouse: Bool { false }
+	var controllerMouse: Bool { false }
+	func setControllerMouse(_ on: Bool) {}
 	func submitLoginPIN(_ pin: String) {}
 	func setMenuOpen(_ open: Bool) { input.setPaused(open) }
 }
@@ -84,6 +108,8 @@ struct StreamStats: Equatable {
 	var replacedFrames = 0
 	var upscaler = "Off"
 	var hdr = false
+	/// PC streams: whether the picture travels encrypted ("" where that isn't a question).
+	var encryption = ""
 
 	// Client latency, averaged over the last second (max in brackets in the HUD)
 	var decodeMs = LatencyMeter.Summary()
@@ -101,4 +127,6 @@ struct StreamStats: Equatable {
 	// Audio
 	var audioUnderruns = 0
 	var audioDroppedMs = 0
+	/// The audio jitter buffer's current target (it grows on a bursty network)
+	var audioBufferMs = 0
 }

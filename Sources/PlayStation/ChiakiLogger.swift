@@ -11,13 +11,27 @@ final class ChiakiLogger {
 
 	private init() {
 		log = .allocate(capacity: 1)
+		// libchiaki's INFO lines carry the console's address, its name, the session ID and dumps of every control
+		// packet: useful while developing, not something a release build should leave in the system log
+#if DEBUG
 		let levels = CHIAKI_LOG_ERROR.rawValue | CHIAKI_LOG_WARNING.rawValue | CHIAKI_LOG_INFO.rawValue
+#else
+		let levels = CHIAKI_LOG_ERROR.rawValue | CHIAKI_LOG_WARNING.rawValue
+#endif
 		chiaki_log_init(log, levels, { level, msg, _ in
 			guard let msg else { return }
+#if DEBUG
 			let text = String(cString: msg)
+#else
+			let text = Redactor.clean(String(cString: msg))
+#endif
 			switch level {
-			case CHIAKI_LOG_ERROR: ChiakiLogger.os.error("\(text, privacy: .public)")
-			case CHIAKI_LOG_WARNING: ChiakiLogger.os.warning("\(text, privacy: .public)")
+			case CHIAKI_LOG_ERROR:
+				ChiakiLogger.os.error("\(text, privacy: .public)")
+				SessionLog.current?.core(text, error: true)
+			case CHIAKI_LOG_WARNING:
+				ChiakiLogger.os.warning("\(text, privacy: .public)")
+				SessionLog.current?.core(text, error: false)
 			default: ChiakiLogger.os.info("\(text, privacy: .public)")
 			}
 		}, nil)

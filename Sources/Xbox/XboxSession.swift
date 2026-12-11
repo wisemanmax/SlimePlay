@@ -32,8 +32,12 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 	@ObservationIgnored private let quality: XboxStreamSettings.Quality
 	@ObservationIgnored private let screenSize: CGSize
 #if os(iOS)
-	@ObservationIgnored private let audioDevice = WebRTCAudioDevice()
+	@ObservationIgnored private let audioDevice: WebRTCAudioDevice
 #endif
+	/// Main thread.
+	@ObservationIgnored private(set) var connectionLost = false
+	/// 0…1. Signaling queue (the Mac sets it on WebRTC's audio track once that exists).
+	@ObservationIgnored private var volume: Float
 	@ObservationIgnored private let sink: WebRTCVideoSink
 	@ObservationIgnored private let link = Link()
 	@ObservationIgnored private let clockStart = CACurrentMediaTime()
@@ -79,21 +83,29 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 		}
 	}
 
-	init(console: XboxConsole, settings: XboxStreamSettings, display: MetalPresenter.Options, screenSize: CGSize) throws {
+	init(console: XboxConsole, settings: XboxStreamSettings, display: MetalPresenter.Options,
+	     audio: AudioPlayer.Options, controls: ControlOptions, screenSize: CGSize) throws {
 		self.console = console
 		self.screenSize = screenSize
+		volume = audio.volume
+#if os(iOS)
+		audioDevice = WebRTCAudioDevice(options: audio)
+#endif
 		quality = settings.quality
 		title = console.name
 		let meter = LatencyMeter()
 		self.meter = meter
 		guard let presenter = MetalPresenter(meter: meter) else { throw PSSession.SessionError.noMetal }
-		var options = display
-		options.streamFPS = 60
-		presenter.apply(options)
+		presenter.apply(display)
+		presenter.streamFPS = 60
 		self.presenter = presenter
 		sink = WebRTCVideoSink(presenter: presenter, meter: meter)
 		input.keyboardAsGamepad = true
-		input.motionEnabled = false
+		// Xbox remote play has no motion input
+		var controls = controls
+		controls.motion = false
+		input.configure(controls)
+		feedback.configure(controls)
 		link.session = self
 		sink.onFrame = { [weak self] rtpTimestamp in self?.frameShown(rtpTimestamp) }
 	}
@@ -168,6 +180,39 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 		input.setInactive(!active)
 	}
 
+	func setVolume(_ volume: Float) {
+#if os(iOS)
+		audioDevice.setVolume(volume)
+#else
+		queue.async { [self] in
+			self.volume = volume
+			applyVolume()
+		}
+#endif
+	}
+
+	func refreshVideo() {
+		guard !isStopped, state == .streaming else { return }
+		requestKeyframe()
+	}
+
+	/// The received audio track exists from here on. Any thread.
+	private func remoteDescriptionSet() {
+#if !os(iOS)
+		queue.async { [self] in applyVolume() }
+#endif
+	}
+
+#if !os(iOS)
+	/// The Mac plays through WebRTC's own audio device, so the volume is set on the received track
+	/// (a gain, where 1 leaves it as it is). Signaling queue.
+	private func applyVolume() {
+		for transceiver in peer?.transceivers ?? [] where transceiver.mediaType == .audio {
+			(transceiver.receiver.track as? RTCAudioTrack)?.source.volume = Double(volume)
+		}
+	}
+#endif
+
 	func performHostActionAndStop(completion: @escaping () -> Void) {
 		stop()
 		completion()
@@ -210,14 +255,15 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 		}
 	}
 
-	/// Main thread.
-	private func fail(_ message: String) {
+	/// Main thread. lost: the connection dropped mid-stream, so starting again is worth trying.
+	private func fail(_ message: String, lost: Bool = false) {
 		guard !isStopped else { return }
 		switch state {
 		case .ended: return
 		default: break
 		}
 		feedback.reset()
+		connectionLost = lost
 		state = .ended(message: message)
 	}
 
@@ -300,11 +346,12 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
 			queue.async { [self] in
 				guard let peer else { return continuation.resume(throwing: CancellationError()) }
-				peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp)) { error in
+				peer.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp)) { [weak self] error in
 					if let error {
 						Self.log.error("answer rejected: \(error.localizedDescription, privacy: .public)")
 						continuation.resume(throwing: SessionError.webRTC("the Xbox's answer"))
 					} else {
+						self?.remoteDescriptionSet()
 						continuation.resume()
 					}
 				}
@@ -355,7 +402,7 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 			if self.state == .connecting {
 				fail("Couldn't reach the Xbox over the network. At home this usually just works; elsewhere, check that the Xbox's network settings report an Open or Moderate NAT type.")
 			} else {
-				fail("The connection to the Xbox was lost.")
+				fail("The connection to the Xbox was lost.", lost: true)
 			}
 		}
 	}
@@ -618,6 +665,9 @@ final class XboxSession: StreamBackend, Identifiable, @unchecked Sendable {
 		s.inputMs = window.summaries[.input] ?? .init()
 		s.audioUnderruns = audio.underruns
 		s.audioDroppedMs = audio.droppedMs
+#if os(iOS)
+		s.audioBufferMs = audioDevice.bufferMs
+#endif
 		stats = s
 	}
 }

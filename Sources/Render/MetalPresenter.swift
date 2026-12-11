@@ -5,7 +5,7 @@ import os
 import QuartzCore
 import simd
 
-/// Low-latency presenter: decoded frame → (optional MetalFX upscale) → CAMetalLayer.
+/// Low-latency presenter: decoded frame → (optional MetalFX upscale) → (optional sharpening) → CAMetalLayer.
 ///
 /// Latency rules it follows:
 /// - Newest frame wins. The render queue waits for a drawable first and only then takes the latest decoded
@@ -15,13 +15,15 @@ import simd
 /// - The image is sampled straight from VideoToolbox's IOSurface (no CPU copy).
 /// - On Mac, V-Sync can be turned off for the lowest possible latency (at the cost of tearing).
 final class MetalPresenter: @unchecked Sendable {
+	/// What the user can change, also while a stream is running (the next frame picks it up).
 	struct Options: Equatable {
 		var upscaling = true
 		var allowHDR = true
 		/// macOS only: present immediately instead of waiting for the display refresh.
 		var vsyncOff = false
-		/// Frame rate the console sends; used to pick how many drawables to allow.
-		var streamFPS = 60
+		var scaling = PictureScaling.fit
+		/// Contrast-adaptive sharpening strength, 0 = off … 1.
+		var sharpness: Float = 0
 	}
 
 	let layer = CAMetalLayer()
@@ -45,7 +47,10 @@ final class MetalPresenter: @unchecked Sendable {
 	private var intermediate: MTLTexture?
 	private let upscalerSupported: Bool
 	private let renderQueue = DispatchQueue(label: "SlimePlay.render", qos: .userInteractive)
-	private var options = Options()
+	/// Written on the main thread, read by the render queue once per frame.
+	private let options = OSAllocatedUnfairLock(initialState: Options())
+	/// Frame rate the host sends; used to pick how many drawables to allow. Main thread, set before streaming.
+	var streamFPS = 60
 	private var layerIsHDR = false
 	/// Format whose HDR10 metadata the layer currently carries.
 	private var hdrFormat: CMVideoFormatDescription?
@@ -83,7 +88,7 @@ final class MetalPresenter: @unchecked Sendable {
 
 	/// Call on the main thread.
 	func apply(_ newOptions: Options) {
-		options = newOptions
+		options.withLock { $0 = newOptions }
 #if os(macOS)
 		layer.displaySyncEnabled = !newOptions.vsyncOff
 #endif
@@ -100,7 +105,7 @@ final class MetalPresenter: @unchecked Sendable {
 	/// refresh late on a 60 Hz screen.
 	func setDisplayRate(_ hz: Int) {
 		guard hz > 0 else { return }
-		layer.maximumDrawableCount = Double(hz) < 1.5 * Double(options.streamFPS) ? 2 : 3
+		layer.maximumDrawableCount = Double(hz) < 1.5 * Double(streamFPS) ? 2 : 3
 	}
 
 	/// Stops drawing while the app is inactive or in the background. Any thread.
@@ -143,6 +148,7 @@ final class MetalPresenter: @unchecked Sendable {
 	// MARK: - Rendering (render queue)
 
 	private func render(_ frame: VideoDecoder.Frame, on drawable: CAMetalDrawable?) {
+		let options = self.options.withLock { $0 }
 		let pixelBuffer = frame.pixelBuffer
 		let width = CVPixelBufferGetWidth(pixelBuffer)
 		let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -162,40 +168,53 @@ final class MetalPresenter: @unchecked Sendable {
 		      let commandBuffer = queue.makeCommandBuffer() else { return }
 
 		let target = drawable.texture
-		let fit = aspectFit(source: (width, height), in: (target.width, target.height))
+		let placement = Placement(source: (width, height), target: (target.width, target.height), scaling: options.scaling)
 		var params = color.params
 
-		let scaleFactor = Double(fit.width) / Double(max(width, 1))
-		let upscale = options.upscaling && upscalerSupported && scaleFactor > 1.05
-		var upscalerName = scaleFactor > 1.05 ? "Bilinear" : "Native"
+		let scaleFactor = max(Double(placement.width) / Double(placement.cropWidth),
+		                      Double(placement.height) / Double(placement.cropHeight))
+		let enlarging = scaleFactor > 1.05
+		let sharpen = options.sharpness > 0
+		var upscalerName = enlarging ? "Bilinear" : "Native"
+		let cropViewport = MTLViewport(originX: 0, originY: 0, width: Double(placement.cropWidth),
+		                               height: Double(placement.cropHeight), znear: 0, zfar: 1)
 
-		if upscale, let scaler = scaler(input: (width, height), output: (fit.width, fit.height)),
-		   let intermediate {
-			// 1. YUV → RGB at stream resolution
-			encodePass(commandBuffer, target: intermediate, load: .dontCare,
-			           viewport: MTLViewport(originX: 0, originY: 0, width: Double(width), height: Double(height), znear: 0, zfar: 1),
-			           pipeline: pipeline("yuv_fragment", intermediate.pixelFormat)) { encoder in
-				encoder.setFragmentTexture(planes.luma, index: 0)
-				encoder.setFragmentTexture(planes.chroma, index: 1)
-				encoder.setFragmentBytes(&params, length: MemoryLayout<ColorParams>.stride, index: 0)
-			}
-			// 2. MetalFX spatial upscale to the on-screen size
-			let upscaled = scaler.encode(into: commandBuffer, color: intermediate)
-			// 3. Copy into the drawable, letterboxed
-			encodePass(commandBuffer, target: target, load: .clear, viewport: fit.viewport,
-			           pipeline: pipeline("copy_fragment", target.pixelFormat)) { encoder in
-				encoder.setFragmentTexture(upscaled, index: 0)
-			}
-			upscalerName = "MetalFX"
-		} else {
-			// Single pass: YUV → RGB straight into the drawable; the GPU's bilinear filter handles any scaling.
-			encodePass(commandBuffer, target: target, load: .clear, viewport: fit.viewport,
-			           pipeline: pipeline("yuv_fragment", target.pixelFormat)) { encoder in
+		/// YUV → RGB of the visible part of the picture, at stream resolution
+		func convert(into texture: MTLTexture, viewport: MTLViewport, load: MTLLoadAction) {
+			encodePass(commandBuffer, target: texture, load: load, viewport: viewport,
+			           pipeline: pipeline("yuv_fragment", texture.pixelFormat), crop: placement.crop) { encoder in
 				encoder.setFragmentTexture(planes.luma, index: 0)
 				encoder.setFragmentTexture(planes.chroma, index: 1)
 				encoder.setFragmentBytes(&params, length: MemoryLayout<ColorParams>.stride, index: 0)
 			}
 		}
+		/// The finished RGB image into the drawable, sharpened on the way if asked
+		func finish(_ image: MTLTexture) {
+			var sharpenParams = SIMD4<Float>(options.sharpness, 0, 0, 0)
+			encodePass(commandBuffer, target: target, load: .clear, viewport: placement.viewport,
+			           pipeline: pipeline(sharpen ? "sharpen_fragment" : "copy_fragment", target.pixelFormat)) { encoder in
+				encoder.setFragmentTexture(image, index: 0)
+				if sharpen { encoder.setFragmentBytes(&sharpenParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0) }
+			}
+		}
+
+		if options.upscaling, upscalerSupported, enlarging,
+		   let scaler = scaler(input: (placement.cropWidth, placement.cropHeight), output: (placement.width, placement.height)),
+		   let rgb = intermediateTexture(width: placement.cropWidth, height: placement.cropHeight, usage: scaler.colorTextureUsage) {
+			// 1. YUV → RGB at stream resolution  2. MetalFX spatial upscale to the on-screen size
+			// 3. Into the drawable (letterboxed in Fit mode)
+			convert(into: rgb, viewport: cropViewport, load: .dontCare)
+			finish(scaler.encode(into: commandBuffer, color: rgb))
+			upscalerName = "MetalFX"
+		} else if sharpen, let rgb = intermediateTexture(width: placement.cropWidth, height: placement.cropHeight, usage: []) {
+			// Sharpening reads neighbouring RGB pixels, so convert first; the GPU's bilinear filter scales.
+			convert(into: rgb, viewport: cropViewport, load: .dontCare)
+			finish(rgb)
+		} else {
+			// Single pass: YUV → RGB straight into the drawable; the GPU's bilinear filter handles any scaling.
+			convert(into: target, viewport: placement.viewport, load: .clear)
+		}
+		if sharpen { upscalerName += " + Sharpen" }
 
 		let meter = meter
 #if targetEnvironment(simulator)
@@ -225,15 +244,18 @@ final class MetalPresenter: @unchecked Sendable {
 		commandBuffer.commit()
 
 		lastStreamSize = CGSize(width: width, height: height)
-		lastOutputSize = CGSize(width: fit.width, height: fit.height)
+		lastOutputSize = CGSize(width: placement.width, height: placement.height)
 		lastUpscaler = upscalerName
 		lastHDR = wantHDR
 	}
 
+	/// crop: the part of the source to draw, as texture-coordinate scale (xy) and offset (zw).
 	private func encodePass(_ commandBuffer: MTLCommandBuffer, target: MTLTexture, load: MTLLoadAction,
 	                        viewport: MTLViewport, pipeline: MTLRenderPipelineState?,
+	                        crop: SIMD4<Float> = SIMD4(1, 1, 0, 0),
 	                        bind: (MTLRenderCommandEncoder) -> Void) {
 		guard let pipeline else { return }
+		var crop = crop
 		let pass = MTLRenderPassDescriptor()
 		pass.colorAttachments[0].texture = target
 		pass.colorAttachments[0].loadAction = load
@@ -242,6 +264,7 @@ final class MetalPresenter: @unchecked Sendable {
 		guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
 		encoder.setRenderPipelineState(pipeline)
 		encoder.setViewport(viewport)
+		encoder.setVertexBytes(&crop, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
 		bind(encoder)
 		encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 		encoder.endEncoding()
@@ -268,16 +291,27 @@ final class MetalPresenter: @unchecked Sendable {
 			return upscaler
 		}
 		upscaler = nil
-		intermediate = nil
-		let format = MTLPixelFormat.rgba16Float
-		guard let made = SpatialUpscaler(device: device, input: inSize, output: outSize, format: format) else { return nil }
-		let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-			pixelFormat: format, width: input.0, height: input.1, mipmapped: false)
-		descriptor.usage = made.colorTextureUsage.union([.renderTarget, .shaderRead])
-		descriptor.storageMode = .private
-		intermediate = device.makeTexture(descriptor: descriptor)
+		guard let made = SpatialUpscaler(device: device, input: inSize, output: outSize, format: Self.intermediateFormat) else { return nil }
 		upscaler = made
 		return made
+	}
+
+	/// Half-float keeps 10-bit HDR intact, and is what MetalFX is set up for.
+	private static let intermediateFormat = MTLPixelFormat.rgba16Float
+
+	/// The RGB image at stream resolution that MetalFX and the sharpening pass read. Rebuilt when the stream
+	/// (or the part of it shown) changes size, or MetalFX needs more from the texture.
+	private func intermediateTexture(width: Int, height: Int, usage: MTLTextureUsage) -> MTLTexture? {
+		let usage = usage.union([.renderTarget, .shaderRead])
+		if let intermediate, intermediate.width == width, intermediate.height == height, intermediate.usage.contains(usage) {
+			return intermediate
+		}
+		let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+			pixelFormat: Self.intermediateFormat, width: width, height: height, mipmapped: false)
+		descriptor.usage = usage
+		descriptor.storageMode = .private
+		intermediate = device.makeTexture(descriptor: descriptor)
+		return intermediate
 	}
 
 	private struct Planes {
@@ -420,18 +454,44 @@ private struct ColorInfo {
 	}
 }
 
-private struct Fit {
+/// Which part of the picture is shown and where it lands in the drawable.
+private struct Placement {
+	/// The part of the decoded image that's shown, in its pixels (all of it, except in Fill mode).
+	let cropWidth: Int
+	let cropHeight: Int
+	/// The same as texture coordinates: scale in xy, offset in zw.
+	let crop: SIMD4<Float>
+	/// Size and position on screen, in drawable pixels.
 	let width: Int
 	let height: Int
 	let viewport: MTLViewport
-}
 
-private func aspectFit(source: (Int, Int), in target: (Int, Int)) -> Fit {
-	let sw = Double(max(source.0, 1)), sh = Double(max(source.1, 1))
-	let tw = Double(target.0), th = Double(target.1)
-	let scale = min(tw / sw, th / sh)
-	let w = (sw * scale).rounded(), h = (sh * scale).rounded()
-	let x = ((tw - w) / 2).rounded(), y = ((th - h) / 2).rounded()
-	return Fit(width: Int(w), height: Int(h),
-	           viewport: MTLViewport(originX: x, originY: y, width: w, height: h, znear: 0, zfar: 1))
+	init(source: (Int, Int), target: (Int, Int), scaling: PictureScaling) {
+		let sw = Double(max(source.0, 1)), sh = Double(max(source.1, 1))
+		let tw = Double(max(target.0, 1)), th = Double(max(target.1, 1))
+		var cw = sw, ch = sh
+		var w = tw, h = th
+		switch scaling {
+		case .fit:
+			let scale = min(tw / sw, th / sh)
+			w = (sw * scale).rounded()
+			h = (sh * scale).rounded()
+		case .fill:
+			// Keep the picture's proportions and cut off what overhangs: crop the source to the screen's shape
+			if sw / sh > tw / th {
+				cw = min(max((sh * tw / th).rounded(), 2), sw)
+			} else {
+				ch = min(max((sw * th / tw).rounded(), 2), sh)
+			}
+		case .stretch:
+			break
+		}
+		cropWidth = Int(cw)
+		cropHeight = Int(ch)
+		crop = SIMD4(Float(cw / sw), Float(ch / sh), Float((sw - cw) / (2 * sw)), Float((sh - ch) / (2 * sh)))
+		width = Int(w)
+		height = Int(h)
+		viewport = MTLViewport(originX: ((tw - w) / 2).rounded(), originY: ((th - h) / 2).rounded(),
+		                       width: w, height: h, znear: 0, zfar: 1)
+	}
 }

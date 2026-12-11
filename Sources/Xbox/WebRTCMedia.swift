@@ -17,7 +17,7 @@ final class WebRTCAudioDevice: NSObject, RTCAudioDevice {
 	private static let channels = 2
 	private static let chunkFrames = 480 // 10 ms
 
-	private let player = AudioPlayer()
+	private let player: AudioPlayer
 	private let state = OSAllocatedUnfairLock(initialState: Flags())
 	private var delegate: RTCAudioDeviceDelegate?
 	private var thread: Thread?
@@ -37,14 +37,22 @@ final class WebRTCAudioDevice: NSObject, RTCAudioDevice {
 	var deviceOutputSampleRate: Double { Self.rate }
 	var outputIOBufferDuration: TimeInterval { 0.01 }
 	var outputNumberOfChannels: Int { Self.channels }
-	var outputLatency: TimeInterval { AudioPlayer.targetSeconds }
+	var outputLatency: TimeInterval { player.targetSeconds }
 	var isInitialized: Bool { state.withLock { $0.initialized } }
 	var isPlayoutInitialized: Bool { state.withLock { $0.playoutInitialized } }
 	var isPlaying: Bool { state.withLock { $0.playing } }
 	var isRecordingInitialized: Bool { state.withLock { $0.recordingInitialized } }
 	var isRecording: Bool { state.withLock { $0.recording } }
 
+	init(options: AudioPlayer.Options) {
+		player = AudioPlayer(options: options)
+		super.init()
+	}
+
 	func takeStats() -> (underruns: Int, droppedMs: Int) { player.takeStats() }
+	var bufferMs: Int { player.bufferMs }
+
+	func setVolume(_ volume: Float) { player.setVolume(volume) }
 
 	func initialize(with delegate: RTCAudioDeviceDelegate) -> Bool {
 		self.delegate = delegate

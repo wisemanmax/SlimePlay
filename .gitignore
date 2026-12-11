@@ -2,7 +2,14 @@ build/
 third_party/
 *.xcodeproj/
 Config/Local.xcconfig
+# Your own name and icon for the app (scripts/apply-appearance.sh)
+Config/Appearance.xcconfig
+Platforms/*/Custom.xcassets/
 .DS_Store
 xcuserdata/
 Platforms/*/Info.plist
 Platforms/*/*.entitlements
+# In a worktree these are symlinks to the main checkout (a trailing slash would only match real folders)
+/build
+/third_party
+/logs
